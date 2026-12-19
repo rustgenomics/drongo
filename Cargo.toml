@@ -12,8 +12,8 @@ version = "0.3.8"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
-repository = "https://github.com/koensci/drongo"
-documentation = "https://github.com/koensci/drongo#readme"
+repository = "https://github.com/rustgenomics/drongo"
+documentation = "https://github.com/rustgenomics/drongo#readme"
 keywords = ["bioinformatics", "atac-seq", "cutandrun", "hi-c", "genomics"]
 
 [workspace.dependencies]

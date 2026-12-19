@@ -1,6 +1,6 @@
 # Drongo
 
-[![CI](https://github.com/koensci/drongo/actions/workflows/ci.yml/badge.svg)](https://github.com/koensci/drongo/actions/workflows/ci.yml)
+[![CI](https://github.com/rustgenomics/drongo/actions/workflows/ci.yml/badge.svg)](https://github.com/rustgenomics/drongo/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/drongo.svg)](https://crates.io/crates/drongo)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -8,7 +8,7 @@
 
 **Single-pass, zero-BAM genomic profiler and sample authenticator for short-read chromatin and 3D-genome sequencing.**
 
-Drongo processes ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, Micro-C, HiChIP, and low-pass DNA/Input/IgG FASTQs directly in pure Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`). It is the chromatin counterpart to [**`loris`**](https://github.com/koensci/loris) (RNA-seq), [**`langur`**](https://github.com/koensci/langur) (splicing/APA), [**`spurfowl`**](https://github.com/koensci/spurfowl) (WES/DNA panels), and [**`lanceotron-rs`**](https://github.com/koensci/lanceotron-rs) (peak calling), with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+Drongo processes ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, Micro-C, HiChIP, and low-pass DNA/Input/IgG FASTQs directly in pure Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`). It is the chromatin counterpart to [**`loris`**](https://github.com/rustgenomics/loris) (RNA-seq), [**`langur`**](https://github.com/rustgenomics/langur) (splicing/APA), [**`spurfowl`**](https://github.com/rustgenomics/spurfowl) (WES/DNA panels), and [**`lanceotron-rs`**](https://github.com/rustgenomics/lanceotron-rs) (peak calling), with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 <br clear="right" />
 
@@ -88,9 +88,9 @@ cargo install drongo
 ```
 
 ### Prebuilt Binaries & Source
-Prebuilt Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) archives with `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/koensci/drongo/releases), or build from source:
+Prebuilt Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) archives with `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/rustgenomics/drongo/releases), or build from source:
 ```bash
-git clone https://github.com/koensci/drongo.git
+git clone https://github.com/rustgenomics/drongo.git
 cd drongo
 cargo build --release
 ./target/release/drongo --help
