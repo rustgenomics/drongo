@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to Drongo are documented in this file.
+
+## v0.3.9
+
+- **Synced to `genomics-rs 0.3.1` (`genomics-core`, `genomics-qc`, `genomics-anno`):**
+  - **Anti-diagonal `i16` NEON Gotoh DP (`2.06×–3.18×` kernel speedup):** delivers **`1.24×–1.26×`** faster end-to-end ATAC-seq (`3.58 s → 2.84 s` on `EV_N_2_2M` at `-t 8`, `−19.5%` retired instructions) and In Situ Hi-C (`15.98 s → 12.91 s` on 5M PE `SRR1658695` at `-t 12`, `−18.1%` retired instructions) with **100% SHA-256 bit-identity** across all outputs (`13/13` ATAC, `14/14` ATAC + BigWig, `15/15` Hi-C).
+  - **Expanded zero-external-file built-in QC:** upgraded to **4,000 GRCh38 SNPs × 1,067 cell lines** (1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines) and a **35-taxon microbial/viral/cross-species panel** with `SV40`/`Ad5` `Immortalization_Vector` separation and shallow-chromatin `cohort-qc` hardening.
+
+## v0.3.8
+
+- Upgraded `genomics-{core,qc,anno}` to `0.2.1`.
+
+## v0.3.7
+
+- Upgraded `genomics-{core,qc,anno}` to `0.2.0` (`estimate_ref_free_contam`, expanded built-in panel).
+
+## v0.3.6
+
+- Upgraded `genomics-{core,qc,anno}` to `0.1.7` (`GnomadIndels` on-demand AF lookup for accessible-region indels).
+- Fixed male `chrX` haploid `1N` CNV baseline, high-purity `cnLOH` detection, purity/ploidy-scaled focal `est_cn`, Hi-C short-FR mate overlap dedup & `wasp_pass` merge, PE-overlap discordant indel rejection, anchor-local homopolymer filtering, and 100% deterministic `.chromatin_qc.tsv`/`.hic_qc.tsv` outputs.

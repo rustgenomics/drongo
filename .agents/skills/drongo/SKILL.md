@@ -19,7 +19,7 @@ description: >-
 
 # Drongo Zero-BAM Chromatin & 3D-Genome Workflow
 
-**Drongo** (`v0.3.8`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+**Drongo** (`v0.3.9`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 ## Scope & Tool Selection
 
@@ -71,7 +71,7 @@ drongo inspect-index -x grch38.didx --verify-crc
 
 ## 2. Optional: Build & Inspect a Shared `.gann v1` DB (`build-db`, `inspect-db`)
 
-`drongo profile` runs **zero-setup built-in QC by default** (2,000 GRCh38 SNPs × 1,067 cell lines (1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines), 8 *Mycoplasma* species, 6 viruses, and 17 PerturbAtlas vector cassettes). Build a canonical `.gann v1` (`GENANN01`) DB when you also want full gnomAD common-BAF sites (broadened single-pass reference-free `Contam_Alpha` & WASP ASCA/ASB), k-mer spike-ins, or *Mus musculus* PDX screening. Legacy `.lann` and `.sann` DBs remain readable transparently.
+`drongo profile` runs **zero-setup built-in QC by default** (4,000 GRCh38 SNPs × 1,067 cell lines (1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines), 35-taxon microbial/viral/cross-species panel, and 17 PerturbAtlas vector cassettes). Build a canonical `.gann v1` (`GENANN01`) DB when you also want full gnomAD common-BAF sites (broadened single-pass reference-free `Contam_Alpha` & WASP ASCA/ASB), k-mer spike-ins, or *Mus musculus* PDX screening. Legacy `.lann` and `.sann` DBs remain readable transparently.
 
 ```bash
 drongo build-db \
