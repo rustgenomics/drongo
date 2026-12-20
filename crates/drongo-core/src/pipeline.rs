@@ -74,7 +74,7 @@ pub struct ProfileConfig {
     pub spikein_species: String,
     pub min_spikein_reads: u64,
     pub ann_db: Option<PathBuf>,
-    /// Enable zero-setup built-in DepMap (4,000 SNPs × 1,067 lines) + 35-taxon microbial/viral/cross-species & 17-cassette
+    /// Enable zero-setup built-in DepMap (8,000 SNPs × 1,069 lines) + 35-taxon microbial/viral/cross-species & 17-cassette
     /// vector QC when `ann_db` is `None` (default `true`; disable via `--no-qc`).
     pub enable_builtin_qc: bool,
     pub fp_min_dp: u32,
@@ -704,7 +704,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     };
 
     // Optional external `.gann`/`.lann`/`.sann` DB override; otherwise use lazy built-in
-    // GRCh38 DepMap (4,000 SNPs × 1,067 lines) + 35-taxon microbial/viral/cross-species & 17-cassette vector QC by default
+    // GRCh38 DepMap (8,000 SNPs × 1,069 lines) + 35-taxon microbial/viral/cross-species & 17-cassette vector QC by default
     // (unless `--no-qc` is passed).
     let ann_opt = match cfg.ann_db.as_deref() {
         Some(p) => Some(MmapAnn::open(p)?),

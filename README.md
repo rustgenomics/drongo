@@ -16,10 +16,10 @@ Drongo processes ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, Micro-C, HiChIP, an
 
 ## Overview
 
-Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.3.10** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **11–25× less dirty RAM** than `chromap`:
+Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.3.11** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **11–25× less dirty RAM** than `chromap`:
 
 - **Analysis-ready outputs:** coordinate-sorted BGZF `.fragments.bed.gz`, 4DN `.pairs.gz`, and optional CPM- or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks.
-- **Zero-setup forensic QC (on by default + standalone `drongo qc`):** built-in DepMap/CCLE cell-line authentication (4,000 GRCh38 SNPs × 1,067 cell lines (1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines)), 35-taxon microbial/viral/cross-species panel, and 17 PerturbAtlas vector cassettes—no external database required (`--no-qc` to disable; `-d <.gann>` for the full gnomAD/spike-in panel). Run **`drongo qc`** for alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~1.0 s`, `~28 MB` RSS on 2M PE ATAC-seq).
+- **Zero-setup forensic QC (on by default + standalone `drongo qc`):** built-in DepMap/CCLE cell-line authentication (8,000 GRCh38 SNPs × 1,069 cell lines (1,042 DepMap + 27 workhorse/sarcoma lines)), 35-taxon microbial/viral/cross-species panel, and 17 PerturbAtlas vector cassettes—no external database required (`--no-qc` to disable; `-d <.gann>` for the full gnomAD/spike-in panel). Run **`drongo qc`** for alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~1.0 s`, `~28 MB` RSS on 2M PE ATAC-seq).
 - **Genomic & 3D profiling:** ENCODE/4DN chromatin and Hi-C QC, `P(s)` contact decay, translocations and `ecDNA` trans-hubs, DNA sex dosage, 18 forensic STRs, off-peak CNVs/HomDels/ecDNA, accessible-region variants, and whole-genome WASP ASCA/ASB.
 
 ### Scope Boundary
@@ -63,7 +63,7 @@ Drongo runs the full zero-BAM profiling stack (`-d` companion DB: fragments/pair
 
 3. **Built-In Forensic QC, Zero-Index `qc` & Companion `.gann v1` Databases (`qc`, `build-db`, `inspect-db`, `cohort-qc`)**
    - **Alignment-free, zero-index `drongo qc`:** screens raw FASTQ/FASTA or stdin streams (`-1`/`-2`/`--interleaved`) in `~1.0 s` and `~28 MB` RSS on 2M PE ATAC-seq without building a `.didx`, emitting `.qc.tsv`, `.fp_sites.tsv.gz`, `.fingerprint.tsv`, and `.microbial.tsv`.
-   - **Zero-setup default QC:** automatically tracks 4,000 GRCh38 SNPs (1,067 cell lines: 1,042 DepMap + 15 workhorse + 10 Ewing sarcoma), 35-taxon microbial/viral/cross-species panel, and 17 PerturbAtlas vector cassettes (`--no-qc` to skip).
+   - **Zero-setup default QC:** automatically tracks 8,000 GRCh38 SNPs (1,069 cell lines: 1,042 DepMap + 27 workhorse/sarcoma lines), 35-taxon microbial/viral/cross-species panel, and 17 PerturbAtlas vector cassettes (`--no-qc` to skip).
    - **Full companion DB (`-d <.gann>`):** adds gnomAD common-BAF sites (broadening single-pass reference-free `Contam_Alpha` contamination estimation and WASP ASCA/ASB), spike-in k-mers (*E. coli*, *S. cerevisiae*, *D. melanogaster*), and mouse PDX screening. Legacy `.lann` and `.sann` databases remain readable transparently.
    - **Cross-assay kinship (`cohort-qc`):** combines `.fp_sites.tsv.gz` and unified 2-line `.qc.tsv` outputs across Drongo, Loris, Spurfowl, and Langur into `.cohort_{qc,kinship,swaps}.tsv`.
 

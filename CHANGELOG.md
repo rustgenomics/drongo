@@ -2,6 +2,12 @@
 
 All notable changes to Drongo are documented in this file.
 
+## v0.3.11
+
+- **Synced to `genomics-rs 0.4.0` (`genomics-core`, `genomics-qc`, `genomics-anno`):**
+  - **Expanded 8,000-SNP × 1,069-cell-line built-in panel:** adds +2,900 ENCODE cCRE/DHS open-chromatin SNPs (boosting ATAC/ChIP/CUT&Tag covered SNPs `2.0×–2.6×`), +1,100 GENCODE v50 exon/3'-UTR SNPs, and `WTC11` + `GM23338`/`PGP1` reference iPSC lines.
+  - **>350× faster 2-line mixture solver**, lossless grey-zone `.fp_sites.tsv.gz` emission, 50:50 `Contam_Alpha` fixes, unified `Contam_Status` (`Insufficient` at `< 15`), and 4-bitvector `cohort-qc` with donor clustering.
+
 ## v0.3.10
 
 - **Synced to `genomics-rs 0.3.3` (`genomics-core`, `genomics-qc`, `genomics-anno`):**

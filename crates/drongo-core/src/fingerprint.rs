@@ -369,7 +369,7 @@ impl TrackedSiteIndex {
     }
 
     /// Build a [`TrackedSiteIndex`] directly from an in-memory [`OwnedFpPanel`] (such as
-    /// [`builtin_depmap_panel`]'s embedded 4,000 GRCh38 DepMap/CCLE SNPs) mapped onto `.didx`
+    /// [`builtin_depmap_panel`]'s embedded 8,000 GRCh38 DepMap/CCLE SNPs) mapped onto `.didx`
     /// contigs by bare-canonical chromosome name.
     ///
     /// Cleanly produces `0` tracked sites on non-human or short synthetic contigs whose names or

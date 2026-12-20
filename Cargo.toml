@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.10"
+version = "0.3.11"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -21,9 +21,9 @@ bytemuck = { version = "1.21", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.4"
 flate2 = { version = "1.0", default-features = false, features = ["zlib-ng"] }
-genomics-anno = "0.3.3"
-genomics-core = "0.3.3"
-genomics-qc = "0.3.3"
+genomics-anno = "0.4.0"
+genomics-core = "0.4.0"
+genomics-qc = "0.4.0"
 memchr = "2.8"
 rayon = "1.10"
 rustc-hash = "2.1"
