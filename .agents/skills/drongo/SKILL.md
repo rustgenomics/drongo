@@ -19,7 +19,7 @@ description: >-
 
 # Drongo Zero-BAM Chromatin & 3D-Genome Workflow
 
-**Drongo** (`v0.3.9`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+**Drongo** (`v0.3.10`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 ## Scope & Tool Selection
 

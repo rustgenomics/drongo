@@ -16,7 +16,7 @@ Drongo processes ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, Micro-C, HiChIP, an
 
 ## Overview
 
-Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.3.9** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **11–25× less dirty RAM** than `chromap`:
+Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.3.10** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **11–25× less dirty RAM** than `chromap`:
 
 - **Analysis-ready outputs:** coordinate-sorted BGZF `.fragments.bed.gz`, 4DN `.pairs.gz`, and optional CPM- or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks.
 - **Zero-setup forensic QC (on by default + standalone `drongo qc`):** built-in DepMap/CCLE cell-line authentication (4,000 GRCh38 SNPs × 1,067 cell lines (1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines)), 35-taxon microbial/viral/cross-species panel, and 17 PerturbAtlas vector cassettes—no external database required (`--no-qc` to disable; `-d <.gann>` for the full gnomAD/spike-in panel). Run **`drongo qc`** for alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~1.0 s`, `~28 MB` RSS on 2M PE ATAC-seq).

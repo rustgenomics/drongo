@@ -2,6 +2,13 @@
 
 All notable changes to Drongo are documented in this file.
 
+## v0.3.10
+
+- **Synced to `genomics-rs 0.3.3` (`genomics-core`, `genomics-qc`, `genomics-anno`):**
+  - Two-stage aneuploidy-safe `Contam_Alpha` Beta-Binomial MLE eliminating `>25%` saturation/dip.
+  - Near-50/50 2-line mixture rescue with `top_matches` deduplication.
+  - Trace-regime (`<3%`) minor-line Bonferroni specificity gate.
+
 ## v0.3.9
 
 - **Synced to `genomics-rs 0.3.1` (`genomics-core`, `genomics-qc`, `genomics-anno`):**
