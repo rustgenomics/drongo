@@ -398,11 +398,12 @@ pub fn align_hic_mate(
 
     let lookup_view = didx.lookup_view();
 
+    let k_u16 = k as u16;
     let tally_best_sing = |mins: &[drongo_index::seq::Minimizer],
                            hits: &[Option<drongo_index::MinimizerHits<'_>>]|
-     -> Option<(bool, i64, u32)> {
-        let mut sing_slots: [(bool, i64, u32, u16, u16, u16); 4] =
-            [(false, 0, 0, 0, u16::MAX, 0); 4];
+     -> Option<(bool, i64, u32, u16)> {
+        // (is_rc, diag, gpos, disjoint_cnt, last_end)
+        let mut sing_slots: [(bool, i64, u32, u16, u16); 4] = [(false, 0, 0, 0, 0); 4];
         let mut sing_used = 0usize;
         for (m, h_opt) in mins.iter().zip(hits.iter()) {
             if let Some(drongo_index::MinimizerHits::Inline { global_pos, is_rc }) = *h_opt {
@@ -417,25 +418,25 @@ pub fn align_hic_mate(
                 let mut matched = false;
                 for slot in sing_slots.iter_mut().take(sing_used) {
                     if slot.0 == read_is_rc && slot.1 == diag {
-                        slot.3 += 1;
-                        slot.4 = slot.4.min(qpos);
-                        slot.5 = slot.5.max(qpos);
+                        if qpos >= slot.4 {
+                            slot.3 = slot.3.saturating_add(1);
+                            slot.4 = qpos.saturating_add(k_u16);
+                        }
                         matched = true;
                         break;
                     }
                 }
                 if !matched && sing_used < 4 {
-                    sing_slots[sing_used] = (read_is_rc, diag, global_pos, 1, qpos, qpos);
+                    sing_slots[sing_used] =
+                        (read_is_rc, diag, global_pos, 1, qpos.saturating_add(k_u16));
                     sing_used += 1;
                 }
             }
         }
-        let mut best: Option<(bool, i64, u32)> = None;
-        let mut best_cnt = 0u16;
-        for &(is_rc, diag, gpos, cnt, qmin, qmax) in sing_slots.iter().take(sing_used) {
-            if cnt >= 3 && qmax.saturating_sub(qmin) as usize >= k && cnt > best_cnt {
-                best_cnt = cnt;
-                best = Some((is_rc, diag, gpos));
+        let mut best: Option<(bool, i64, u32, u16)> = None;
+        for &(is_rc, diag, gpos, dcnt, _) in sing_slots.iter().take(sing_used) {
+            if dcnt >= 3 && best.is_none_or(|b| dcnt > b.3) {
+                best = Some((is_rc, diag, gpos, dcnt));
             }
         }
         best
@@ -478,8 +479,8 @@ pub fn align_hic_mate(
         }
         let mut b1_hits: [Option<drongo_index::MinimizerHits<'_>>; 8] = [None; 8];
         lookup_view.lookup_batch(&b1_hashes, &mut b1_hits);
-        let mut sing_slots: [(bool, i64, u32, u16, u16, u16); 4] =
-            [(false, 0, 0, 0, u16::MAX, 0); 4];
+        // (is_rc, diag, gpos, disjoint_cnt, last_end)
+        let mut sing_slots: [(bool, i64, u32, u16, u16); 4] = [(false, 0, 0, 0, 0); 4];
         let mut sing_used = 0usize;
         for j in 0..8 {
             let idx = b1_idxs[j];
@@ -498,25 +499,25 @@ pub fn align_hic_mate(
                 let mut matched = false;
                 for slot in sing_slots.iter_mut().take(sing_used) {
                     if slot.0 == read_is_rc && slot.1 == diag {
-                        slot.3 += 1;
-                        slot.4 = slot.4.min(qpos);
-                        slot.5 = slot.5.max(qpos);
+                        if qpos >= slot.4 {
+                            slot.3 = slot.3.saturating_add(1);
+                            slot.4 = qpos.saturating_add(k_u16);
+                        }
                         matched = true;
                         break;
                     }
                 }
                 if !matched && sing_used < 4 {
-                    sing_slots[sing_used] = (read_is_rc, diag, global_pos, 1, qpos, qpos);
+                    sing_slots[sing_used] =
+                        (read_is_rc, diag, global_pos, 1, qpos.saturating_add(k_u16));
                     sing_used += 1;
                 }
             }
         }
-        let mut b1_best: Option<(bool, i64, u32)> = None;
-        let mut b1_cnt = 0u16;
-        for &(is_rc, diag, gpos, cnt, qmin, qmax) in sing_slots.iter().take(sing_used) {
-            if cnt >= 3 && qmax.saturating_sub(qmin) as usize >= k && cnt > b1_cnt {
-                b1_cnt = cnt;
-                b1_best = Some((is_rc, diag, gpos));
+        let mut b1_best: Option<(bool, i64, u32, u16)> = None;
+        for &(is_rc, diag, gpos, dcnt, _) in sing_slots.iter().take(sing_used) {
+            if dcnt >= 3 && b1_best.is_none_or(|b| dcnt > b.3) {
+                b1_best = Some((is_rc, diag, gpos, dcnt));
             }
         }
         if b1_best.is_some() {
@@ -535,7 +536,7 @@ pub fn align_hic_mate(
         all_probed = true;
         tally_best_sing(&sc.mins, &cached_hits)
     };
-    if let Some((sing_best_rc, sing_best_diag, sing_best_gpos)) = best_sing {
+    if let Some((sing_best_rc, sing_best_diag, sing_best_gpos, mut disjoint_cnt)) = best_sing {
         if let Some((cid, _)) = didx.resolve_global_pos(sing_best_gpos) {
             let c = &didx.chroms()[cid as usize];
             let local_start = sing_best_diag - (c.global_offset as i64);
@@ -558,27 +559,62 @@ pub fn align_hic_mate(
                     has_n,
                     cfg,
                 ) {
-                    let aln = ReadAlignment {
-                        chrom_id: cid,
-                        pos_0based: hit.ref_start as u32,
-                        ref_len: hit.ref_len as u32,
-                        is_rc: sing_best_rc,
-                        score: hit.score,
-                        second_best_score: 0,
-                        mapq: 60,
-                        mismatches: hit.mismatches,
-                        indels: 0,
-                        left_clip: 0,
-                        right_clip: 0,
-                        cigar: hit.cigar,
-                    };
-                    out.push(HicSegment {
-                        aln,
-                        q_start: 0,
-                        q_end: read_len as u16,
-                        is_unique: 60 >= hic_min_mapq,
-                    });
-                    return out;
+                    // Exact pigeonhole bound (matching `mapper.rs` Stage 0b):
+                    // `disjoint >= 3 + hit.mismatches` proves `margin >= 6 * 3 = 18` against any
+                    // 2-copy paralog; if Batch-1 stopped early, finish Batch-2 to recount disjoint.
+                    let needed = 3u16.saturating_add(hit.mismatches);
+                    if disjoint_cnt < needed && !all_probed {
+                        finish_batch2(&lookup_view, &sc.mins, &mut cached_hits, probed_mask);
+                        all_probed = true;
+                        let mut full_disjoint = 0u16;
+                        let mut last_end = 0u16;
+                        for (m, h_opt) in sc.mins.iter().zip(cached_hits.iter()) {
+                            if let Some(drongo_index::MinimizerHits::Inline { global_pos, is_rc }) =
+                                *h_opt
+                            {
+                                let read_is_rc = m.is_rc != is_rc;
+                                if read_is_rc == sing_best_rc {
+                                    let qpos = m.pos as u16;
+                                    let rq = if !read_is_rc {
+                                        qpos as i64
+                                    } else {
+                                        (read_len - k - qpos as usize) as i64
+                                    };
+                                    let diag = (global_pos as i64) - rq;
+                                    if diag == sing_best_diag && qpos >= last_end {
+                                        full_disjoint = full_disjoint.saturating_add(1);
+                                        last_end = qpos.saturating_add(k_u16);
+                                    }
+                                }
+                            }
+                        }
+                        disjoint_cnt = full_disjoint;
+                    }
+                    if disjoint_cnt >= needed {
+                        let max_possible = (read_len as i32) * cfg.match_score;
+                        let mq = compute_mapq(hit.score, 0, max_possible, 1);
+                        let aln = ReadAlignment {
+                            chrom_id: cid,
+                            pos_0based: hit.ref_start as u32,
+                            ref_len: hit.ref_len as u32,
+                            is_rc: sing_best_rc,
+                            score: hit.score,
+                            second_best_score: 0,
+                            mapq: mq,
+                            mismatches: hit.mismatches,
+                            indels: 0,
+                            left_clip: 0,
+                            right_clip: 0,
+                            cigar: hit.cigar,
+                        };
+                        out.push(HicSegment {
+                            aln,
+                            q_start: 0,
+                            q_end: read_len as u16,
+                            is_unique: mq >= hic_min_mapq,
+                        });
+                        return out;
+                    }
                 }
             }
         }
@@ -592,7 +628,8 @@ pub fn align_hic_mate(
         append_revcomp_normalized(seq, &mut sc.rc);
     }
 
-    let mut min_trunc: SmallVec<[bool; 64]> = SmallVec::with_capacity(sc.mins.len());
+    // Per-minimizer status: `0 = absent (None)`, `1 = truncated / high-occ`, `2 = active non-truncated seed`
+    let mut min_status: SmallVec<[u8; 64]> = SmallVec::with_capacity(sc.mins.len());
     sc.raw_hits.clear();
 
     const PASS_A_OCC: usize = 32;
@@ -605,14 +642,15 @@ pub fn align_hic_mate(
 
     for (m, &h_opt) in sc.mins.iter().zip(cached_hits.iter()) {
         let Some(hits) = h_opt else {
-            min_trunc.push(false);
+            min_status.push(0);
             continue;
         };
-        min_trunc.push(hits.is_truncated());
         let occ = hits.len();
-        if occ == 0 || occ > cfg.max_seed_occ {
+        if hits.is_truncated() || occ == 0 || occ > cfg.max_seed_occ {
+            min_status.push(1);
             continue;
         }
+        min_status.push(2);
         let qpos = m.pos as u16;
         let is_left = qpos.saturating_add(half_k) < mid_q;
         if occ <= PASS_A_OCC {
@@ -843,20 +881,32 @@ pub fn align_hic_mate(
         let max_poss = (a_len as i32) * cfg.match_score;
         let mut mq = compute_mapq(s.aln.score, best_as2, max_poss, near_ties);
 
-        // Per-segment truncation guard on `[s.q_start, s.q_end)` only
+        // Per-segment truncation guard on `[s.q_start, s.q_end)` counting window-disjoint (`k + w - 1`)
+        // non-truncated seeds so a single SNP cannot escape via adjacent minimizer window shifts.
+        let disjoint_step = (k + w.saturating_sub(1)) as u16;
         let mut seg_mins = 0u16;
         let mut seg_trunc = 0u16;
+        let mut seg_non_trunc_disjoint = 0u16;
+        let mut last_nt_end = 0u16;
         for (mi, m) in sc.mins.iter().enumerate() {
             let ms = m.pos as u16;
-            let me = ms.saturating_add(k as u16);
+            let me = ms.saturating_add(k_u16);
             if ms >= s.q_start && me <= s.q_end {
-                seg_mins += 1;
-                if min_trunc[mi] {
-                    seg_trunc += 1;
+                seg_mins = seg_mins.saturating_add(1);
+                match min_status[mi] {
+                    1 => seg_trunc = seg_trunc.saturating_add(1),
+                    2 if ms >= last_nt_end => {
+                        seg_non_trunc_disjoint = seg_non_trunc_disjoint.saturating_add(1);
+                        last_nt_end = ms.saturating_add(disjoint_step);
+                    }
+                    _ => {}
                 }
             }
         }
-        if seg_mins >= 3 && (seg_trunc as u32) * 2 >= (seg_mins as u32) && seg_mins - seg_trunc <= 1 {
+        if seg_mins >= 3
+            && (seg_trunc as u32) * 2 >= (seg_mins as u32)
+            && seg_non_trunc_disjoint <= 1
+        {
             mq = mq.min(3);
         }
 
@@ -1504,5 +1554,117 @@ mod tests {
         assert_eq!(PairType::UR.flip(), PairType::RU);
         assert_eq!(PairType::MU.flip(), PairType::UM);
         assert_eq!(PairType::UU.flip(), PairType::UU);
+    }
+
+    #[test]
+    fn test_hic_stage1_paralog_tie_short_read_len_cap_and_repeat_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("hic_paralog.fa");
+        let didx_path = dir.path().join("hic_paralog.didx");
+
+        let bases = *b"ACGT";
+        let mut seq = Vec::with_capacity(120_000);
+        let mut st = 0x1357_9BDF_2468_ACE0u64;
+        for _ in 0..120_000 {
+            st = mix64(st);
+            seq.push(bases[(st & 3) as usize]);
+        }
+        let flip = |b: u8| match b {
+            b'A' => b'G',
+            b'C' => b'T',
+            b'G' => b'A',
+            _ => b'C',
+        };
+
+        // 1. 2-copy segmental duplication (Copy A @ 5_000, Copy B @ 35_000, 300 bp) differing at 4 SNPs
+        let copy_a = 5_000usize;
+        let copy_b = 35_000usize;
+        let block = seq[copy_a..copy_a + 300].to_vec();
+        seq[copy_b..copy_b + 300].copy_from_slice(&block);
+        for &off in &[45usize, 95, 115, 135] {
+            seq[copy_b + off] = flip(seq[copy_b + off]);
+        }
+
+        // 2. 25-copy truncated repeat (300 bp each, Copy #0 @ 50_000 with 1 SNP at offset 50)
+        let rep = seq[1_000..1_300].to_vec();
+        for c in 0..25usize {
+            let off = 50_000 + c * 2_000;
+            seq[off..off + 300].copy_from_slice(&rep);
+        }
+        let rep_c0 = 50_000usize;
+        seq[rep_c0 + 50] = flip(seq[rep_c0 + 50]);
+
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &IndexBuildConfig {
+                max_occ: 8,
+                embed_grch38_metadata: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+        let cfg = AlignConfig::default();
+        let mut hsc = HicAlignScratch::new();
+        let mut msc = crate::AlignScratch::new();
+
+        // 1a: Exact 2-copy paralog tie (2 mm vs Copy A, 2 mm vs Copy B -> score 288 == 288, MAPQ = 0!)
+        let mut tie_read = seq[copy_a..copy_a + 150].to_vec();
+        tie_read[115] = seq[copy_b + 115];
+        tie_read[135] = seq[copy_b + 135];
+        let segs_tie = align_hic_mate(&didx, &tie_read, &cfg, 10, &mut hsc);
+        assert_eq!(segs_tie.len(), 1);
+        assert_eq!(segs_tie[0].aln.score, 288);
+        assert_eq!(segs_tie[0].aln.second_best_score, 288);
+        assert_eq!(segs_tie[0].aln.mapq, 0, "exact 2-copy paralog tie must have MAPQ 0");
+        assert!(!segs_tie[0].is_unique);
+
+        // 1b: delta=6 paralog (2 mm vs Copy A = 288, 3 mm vs Copy B = 282 -> MAPQ = 20, NOT hardcoded 60!)
+        let mut d6_read = seq[copy_a..copy_a + 150].to_vec();
+        d6_read[115] = seq[copy_b + 115];
+        d6_read[135] = match (seq[copy_a + 135], seq[copy_b + 135]) {
+            (b'A', b'G') | (b'G', b'A') => b'C',
+            _ => b'A',
+        };
+        let segs_d6 = align_hic_mate(&didx, &d6_read, &cfg, 10, &mut hsc);
+        assert_eq!(segs_d6.len(), 1);
+        assert_eq!(segs_d6[0].aln.score - segs_d6[0].aln.second_best_score, 6);
+        assert_eq!(segs_d6[0].aln.mapq, 20, "delta=6 paralog must get MAPQ=20, got {}", segs_d6[0].aln.mapq);
+
+        // 1c: Short unique reads (36 bp, 38 bp, 40 bp) must match `align_single_read` `len_cap` (never hardcoded 60)
+        for &len in &[36usize, 38, 40] {
+            let sub = &seq[20_000..20_000 + len];
+            let hs = align_hic_mate(&didx, sub, &cfg, 10, &mut hsc);
+            let ls = crate::align_single_read(&didx, sub, &cfg, &mut msc);
+            let SingleAlignOutcome::Mapped(la) = ls else {
+                panic!("expected linear map for {len} bp unique read");
+            };
+            assert_eq!(hs.len(), 1);
+            assert_eq!(
+                hs[0].aln.mapq, la.mapq,
+                "{len} bp Hi-C MAPQ {} must match linear len_cap MAPQ {}",
+                hs[0].aln.mapq, la.mapq
+            );
+            assert!(hs[0].aln.mapq < 60, "{len} bp read must respect len_cap");
+        }
+
+        // 2d: 100 bp 1-SNP read in 25-copy truncated repeat must cap MAPQ <= 3
+        let rep_read = &seq[rep_c0..rep_c0 + 100];
+        let hs_rep = align_hic_mate(&didx, rep_read, &cfg, 10, &mut hsc);
+        assert_eq!(hs_rep.len(), 1);
+        assert!(
+            hs_rep[0].aln.mapq <= 3,
+            "Hi-C 1-SNP truncated repeat must cap MAPQ <= 3, got {}",
+            hs_rep[0].aln.mapq
+        );
     }
 }

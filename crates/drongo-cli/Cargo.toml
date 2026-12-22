@@ -17,9 +17,9 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-drongo-align = { version = "0.3.11", path = "../drongo-align" }
-drongo-core = { version = "0.3.11", path = "../drongo-core" }
-drongo-index = { version = "0.3.11", path = "../drongo-index" }
+drongo-align = { version = "0.3.12", path = "../drongo-align" }
+drongo-core = { version = "0.3.12", path = "../drongo-core" }
+drongo-index = { version = "0.3.12", path = "../drongo-index" }
 rayon.workspace = true
 
 [dev-dependencies]

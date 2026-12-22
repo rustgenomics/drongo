@@ -12,7 +12,7 @@ readme = "../../README.md"
 description = "Single-pass paired-end chromatin & chimeric Hi-C aligner (Wave-0 adapter/poly-G/dovetail trim, 3-phase MLP minimizer seeding, anchored mate fast-path, NEON Kogge-Stone banded Gotoh, MAPQ, 256-way sharded dedup) for Drongo"
 
 [dependencies]
-drongo-index = { version = "0.3.11", path = "../drongo-index" }
+drongo-index = { version = "0.3.12", path = "../drongo-index" }
 flate2.workspace = true
 genomics-core.workspace = true
 memchr.workspace = true

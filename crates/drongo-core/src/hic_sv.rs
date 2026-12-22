@@ -371,13 +371,28 @@ impl TransSvMatrix {
                 grid.insert((ba, bb), cnt);
             }
 
-            // Candidate `2×2` Mb blocks anchored around cells with `cnt >= 3`
-            let mut visited_starts: Vec<(usize, usize)> = Vec::new();
-            let mut cands: Vec<(usize, usize, u64, f64, f64)> = Vec::new();
+            // Enumerate all 4 candidate `2×2` Mb origins `(ba - da, bb - db)` containing any cell
+            // with `cnt >= 3` so 3-of-4 enriched blocks are never missed when the top-left cell is < 3.
+            let mut cand_origins: Vec<(usize, usize)> = Vec::new();
             for &(ba, bb, cnt) in entries {
-                if cnt < 3 || ba + 1 >= nb_a || bb + 1 >= nb_b {
+                if cnt < 3 {
                     continue;
                 }
+                for da in 0..=1usize {
+                    for db in 0..=1usize {
+                        if let (Some(oa), Some(ob)) = (ba.checked_sub(da), bb.checked_sub(db)) {
+                            if oa + 1 < nb_a && ob + 1 < nb_b {
+                                cand_origins.push((oa, ob));
+                            }
+                        }
+                    }
+                }
+            }
+            cand_origins.sort_unstable();
+            cand_origins.dedup();
+            let mut visited_starts: Vec<(usize, usize)> = Vec::new();
+            let mut cands: Vec<(usize, usize, u64, f64, f64)> = Vec::new();
+            for (ba, bb) in cand_origins {
                 let mut block_obs = 0u64;
                 let mut block_exp = 0.0_f64;
                 let mut enriched_sub = 0u32;
@@ -668,6 +683,40 @@ mod tests {
                 && c.chrom2 == "chr22"
                 && c.obs_contacts >= 50),
             "expected t(11;22) Translocation_Candidate, got {calls:?}"
+        );
+
+        // 3-of-4 enriched 2x2 Mb block where top-left cell (1, 1) has 0 contacts
+        // and cells (1, 2), (2, 1), (2, 2) have 25 contacts each (75 total!)
+        let mut mat2 = TransSvMatrix::new(&didx);
+        let mut tie2 = 0u32;
+        for &(ba, bb) in &[(1u32, 2u32), (2, 1), (2, 2)] {
+            for k in 0..25u32 {
+                tie2 += 1;
+                mat2.observe_contact(&HicContact::new_canonical(
+                    0,
+                    ba * 1_000_000 + k * 10_000,
+                    false,
+                    60,
+                    ALLELE_NONE,
+                    1,
+                    bb * 1_000_000 + k * 10_000,
+                    true,
+                    60,
+                    ALLELE_NONE,
+                    PairType::UU,
+                    false,
+                    0,
+                    tie2,
+                ));
+            }
+        }
+        let calls2 = mat2.call_translocations_and_ecdna_hubs(&didx, &[]);
+        assert!(
+            calls2.iter().any(|c| c.call_type == "Translocation_Candidate"
+                && c.start1 == 1_000_000
+                && c.start2 == 1_000_000
+                && c.obs_contacts == 75),
+            "expected 3-of-4 enriched 2x2 Mb block with empty top-left cell to be detected, got {calls2:?}"
         );
     }
 }

@@ -2,6 +2,14 @@
 
 All notable changes to Drongo are documented in this file.
 
+## v0.3.12
+
+- **Synced to `genomics-rs 0.4.4` (`genomics-core`, `genomics-qc`, `genomics-anno`):** inherits BGZF stored-block fallback, extreme-tail `beta_inverse_cdf` & Temme `regularized_gamma_p/q`, short-read vector QC fix, passthrough validation, and container/stats hardening.
+- **Hi-C Stage-1 paralog & short-read MAPQ calibration (`drongo-align`):** replaced overlapping singleton span checks with pairwise-disjoint singleton counting (`disjoint >= 3 + hit.mismatches`) and `compute_mapq(...)` in `align_hic_mate`, eliminating `MAPQ = 60` leaks on 2-copy paralog ties and short-read `len_cap` bypasses (`~20%` faster Hi-C and `−24%` false trans contacts).
+- **Truncated-repeat MAPQ guard & CODIS STR flank recovery (`drongo-align`):** switched `SeedSummary::non_trunc_seeds` and Hi-C Stage-2 segment guards to window-disjoint (`k + w - 1`) non-truncated minimizers, applied `is_trunc_dominated()` unconditionally (eliminating weak-decoy bypasses), gated mate-rescue capping strictly on the anchor mate, and preserved high MAPQ on concordant PE pairs with distinct outer 5' unique flanks (`16/17` GRCh38 CODIS STRs at `75–100 bp` PE).
+- **18-locus forensic STR hardening (`drongo-core`):** gated 1D PE/SE STR observations on a unified PCR-dedup key across all MAPQ bands while restoring the `MAPQ >= 10` autosomal STR floor without admitting sub-`min_mapq` fragments to `nuclear_frags`; promoted imbalanced 2-allele het STRs into diploid `A,B` calls (restricting `MultiAllelic_Mixture` to `>= 3` distinct non-stutter alleles); preserved per-locus maximum `Max_Spanable_Allele` in `str-merge`.
+- **WASP, CNV, Hi-C SV & BigWig correctness (`drongo-core`):** computed selective WASP `dist_end` from the aligned span, triggered WASP on soft-clipped reads, and required matching `ref_len` plus flipped-SNP coverage in both SE and PE (`asca.rs`); fixed mixture-ploidy `est_cn` inversion (`purity * ploidy + 2*(1 - purity)`) across arms and focal events (`cnv.rs`); enumerated all 4 `2×2 Mb` candidate origins from `cnt >= 3` cells (`hic_sv.rs`); rejected non-finite BigWig values up front and clamped zoom `sum_data`/`sum_squares` to `f32::MAX` (`bigwig.rs`).
+
 ## v0.3.11
 
 - **Synced to `genomics-rs 0.4.0` (`genomics-core`, `genomics-qc`, `genomics-anno`):**

@@ -386,6 +386,17 @@ fn build_zoom_records(tracks: &[ChromBedGraph], reduction: u32) -> Vec<ZoomRecor
 
 /// Write a valid UCSC BigWig v4 (`.bw`) file from sorted per-chromosome bedGraph tracks.
 pub fn write_bigwig(path: &Path, tracks: &[ChromBedGraph]) -> Result<()> {
+    for tr in tracks {
+        for iv in &tr.intervals {
+            if !iv.value.is_finite() {
+                return Err(DrongoError::InvalidParam(format!(
+                    "BigWig interval {}:{}-{} has non-finite value {}",
+                    tr.name, iv.start, iv.end, iv.value
+                )));
+            }
+        }
+    }
+
     let file = File::create(path).map_err(|e| DrongoError::io_path(path, e))?;
     let mut w = BufWriter::with_capacity(2 * 1024 * 1024, file);
 
@@ -497,8 +508,12 @@ pub fn write_bigwig(path: &Path, tracks: &[ChromBedGraph]) -> Result<()> {
                 raw_buf.extend_from_slice(&z.valid_count.to_le_bytes());
                 raw_buf.extend_from_slice(&z.min_val.to_le_bytes());
                 raw_buf.extend_from_slice(&z.max_val.to_le_bytes());
-                raw_buf.extend_from_slice(&(z.sum_data as f32).to_le_bytes());
-                raw_buf.extend_from_slice(&(z.sum_squares as f32).to_le_bytes());
+                let sum_d = z
+                    .sum_data
+                    .clamp(-(f32::MAX as f64), f32::MAX as f64) as f32;
+                let sum_sq = z.sum_squares.clamp(0.0, f32::MAX as f64) as f32;
+                raw_buf.extend_from_slice(&sum_d.to_le_bytes());
+                raw_buf.extend_from_slice(&sum_sq.to_le_bytes());
             }
             max_uncomp = max_uncomp.max(raw_buf.len() as u32);
             let comp = zlib_compress(&raw_buf)?;
@@ -637,5 +652,71 @@ mod tests {
 
         let bases_cov = u64::from_le_bytes(bytes[summary_off..summary_off + 8].try_into().unwrap());
         assert_eq!(bases_cov, 2 * 1200 * 5 + 100);
+    }
+
+    #[test]
+    fn test_bigwig_rejects_non_finite_and_clamps_huge_zoom_sums() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for &bad_val in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let p = dir.path().join("bad.bw");
+            let tracks = vec![ChromBedGraph {
+                chrom_id: 0,
+                name: "chr1".into(),
+                length: 10_000,
+                intervals: vec![BedGraphInterval {
+                    start: 0,
+                    end: 100,
+                    value: bad_val,
+                }],
+            }];
+            let err = write_bigwig(&p, &tracks).expect_err("non-finite value must be rejected");
+            assert!(matches!(err, DrongoError::InvalidParam(_)));
+            assert!(!p.exists(), "must not create file on validation error");
+        }
+
+        // Huge value `1e19_f32`: `(1e19)^2 * 100 = 1e40` overflows `f32::MAX` (`~3.4e38`) -> must clamp finite!
+        let huge_p = dir.path().join("huge.bw");
+        let huge_tracks = vec![ChromBedGraph {
+            chrom_id: 0,
+            name: "chr1".into(),
+            length: 10_000,
+            intervals: vec![
+                BedGraphInterval {
+                    start: 0,
+                    end: 100,
+                    value: 1.0e19_f32,
+                },
+                BedGraphInterval {
+                    start: 200,
+                    end: 300,
+                    value: 1.0e5_f32,
+                },
+            ],
+        }];
+        write_bigwig(&huge_p, &huge_tracks).unwrap();
+        let bytes = std::fs::read(&huge_p).unwrap();
+        let zoom_levels = u16::from_le_bytes(bytes[6..8].try_into().unwrap()) as usize;
+        assert!(zoom_levels > 0);
+        // Decode every zoom level's first compressed block and confirm all 4 floats are finite
+        for zi in 0..zoom_levels {
+            let hdr_off = 64 + zi * 24;
+            let z_data_off = u64::from_le_bytes(bytes[hdr_off + 8..hdr_off + 16].try_into().unwrap()) as usize;
+            let z_count = u32::from_le_bytes(bytes[z_data_off..z_data_off + 4].try_into().unwrap()) as usize;
+            assert!(z_count > 0);
+            let mut z = ZlibDecoder::new(&bytes[z_data_off + 4..]);
+            let mut dec = Vec::new();
+            z.read_to_end(&mut dec).unwrap();
+            assert_eq!(dec.len() % 32, 0);
+            for chunk in dec.chunks_exact(32) {
+                let min_v = f32::from_le_bytes(chunk[16..20].try_into().unwrap());
+                let max_v = f32::from_le_bytes(chunk[20..24].try_into().unwrap());
+                let sum_d = f32::from_le_bytes(chunk[24..28].try_into().unwrap());
+                let sum_sq = f32::from_le_bytes(chunk[28..32].try_into().unwrap());
+                assert!(min_v.is_finite() && max_v.is_finite(), "non-finite min/max");
+                assert!(sum_d.is_finite(), "non-finite zoom sum_data={sum_d}");
+                assert!(sum_sq.is_finite(), "non-finite zoom sum_squares={sum_sq}");
+            }
+        }
     }
 }

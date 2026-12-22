@@ -43,11 +43,28 @@ struct SeedCluster {
 }
 
 /// Summary of minimizer uniqueness / repeat truncation for MAPQ calibration.
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug)]
 struct SeedSummary {
     total_mins: u16,
     truncated_mins: u16,
+    /// Number of pairwise-disjoint (`pos >= last_end`) non-truncated minimizers.
     non_trunc_seeds: u16,
+    /// Query 5' offset (`m.pos`) of the first non-truncated minimizer (`u16::MAX` if none).
+    first_non_trunc_pos: u16,
+    /// Query 5' offset (`m.pos`) of the first truncated minimizer (`u16::MAX` if none).
+    first_trunc_pos: u16,
+}
+
+impl Default for SeedSummary {
+    fn default() -> Self {
+        Self {
+            total_mins: 0,
+            truncated_mins: 0,
+            non_trunc_seeds: 0,
+            first_non_trunc_pos: u16::MAX,
+            first_trunc_pos: u16::MAX,
+        }
+    }
 }
 
 impl SeedSummary {
@@ -56,6 +73,13 @@ impl SeedSummary {
         self.truncated_mins >= 3
             && (self.truncated_mins as u32) * 2 >= (self.total_mins as u32)
             && self.non_trunc_seeds <= 1
+    }
+
+    /// True when the mate's outer 5' flank carries a non-truncated unique seed strictly before
+    /// any truncated repeat minimizer (e.g., paired mates flanking opposite sides of a CODIS STR).
+    #[inline]
+    const fn has_outer_unique_flank(self) -> bool {
+        self.non_trunc_seeds >= 1 && self.first_non_trunc_pos < self.first_trunc_pos
     }
 }
 
@@ -265,6 +289,10 @@ fn collect_seed_clusters_from_mins(
     raw_hits.clear();
     out_cands.clear();
     let k = didx.minimizer_k();
+    let w = didx.minimizer_w();
+    // A single 1-bp SNP can perturb minimizer selection across a `(k + w - 1)`-bp window;
+    // requiring spacing `>= k + w - 1` guarantees a single SNP produces at most 1 non-truncated seed.
+    let disjoint_step = k + w.saturating_sub(1);
     if mins.is_empty() || read_len_usize < k {
         return SeedSummary::default();
     }
@@ -273,7 +301,10 @@ fn collect_seed_clusters_from_mins(
     const FAST_OCC_CAP: usize = 32;
     let mut low_occ_seeds = 0usize;
     let mut non_trunc_seeds = 0u16;
+    let mut last_non_trunc_end = 0usize;
     let mut truncated_mins = 0u16;
+    let mut first_non_trunc_pos = u16::MAX;
+    let mut first_trunc_pos = u16::MAX;
     let mut has_higher_occ = false;
 
     let mut local_cache: SmallVec<[Option<MinimizerHits<'_>>; 64]> = SmallVec::new();
@@ -296,14 +327,27 @@ fn collect_seed_clusters_from_mins(
         };
         if hits.is_truncated() {
             truncated_mins = truncated_mins.saturating_add(1);
+            if first_trunc_pos == u16::MAX {
+                first_trunc_pos = m.pos.min(u16::MAX as u32) as u16;
+            }
             continue;
         }
         let occ = hits.len();
         if occ == 0 || occ > cfg.max_seed_occ {
             truncated_mins = truncated_mins.saturating_add(1);
+            if first_trunc_pos == u16::MAX {
+                first_trunc_pos = m.pos.min(u16::MAX as u32) as u16;
+            }
             continue;
         }
-        non_trunc_seeds = non_trunc_seeds.saturating_add(1);
+        let qpos = m.pos as usize;
+        if first_non_trunc_pos == u16::MAX {
+            first_non_trunc_pos = m.pos.min(u16::MAX as u32) as u16;
+        }
+        if qpos >= last_non_trunc_end {
+            non_trunc_seeds = non_trunc_seeds.saturating_add(1);
+            last_non_trunc_end = qpos.saturating_add(disjoint_step);
+        }
         if occ > FAST_OCC_CAP {
             has_higher_occ = true;
             continue;
@@ -349,6 +393,8 @@ fn collect_seed_clusters_from_mins(
         total_mins: mins.len().min(u16::MAX as usize) as u16,
         truncated_mins,
         non_trunc_seeds,
+        first_non_trunc_pos,
+        first_trunc_pos,
     };
     if raw_hits.is_empty() {
         return summary;
@@ -1105,7 +1151,7 @@ pub fn align_single_read(
         Some(mut b) => {
             b.second_best_score = second_best;
             let mut mq = compute_mapq(b.score, second_best, max_possible, near_ties);
-            if has_unexamined_strong || (second_best == 0 && seed_summary.is_trunc_dominated()) {
+            if has_unexamined_strong || seed_summary.is_trunc_dominated() {
                 mq = mq.min(3);
             }
             b.mapq = mq;
@@ -2187,10 +2233,30 @@ pub fn align_paired_reads(
             max_pair_possible,
             near_ties.saturating_add(extra_strong_pairs),
         );
+        let pair_has_distinct_unique_flanks = seed_sum_r1.has_outer_unique_flank()
+            && seed_sum_r2.has_outer_unique_flank()
+            && {
+                let disjoint_step_u32 = (k + didx.minimizer_w().saturating_sub(1)) as u32;
+                let g1 = if !a1.is_rc {
+                    a1.pos_0based
+                        .saturating_add(seed_sum_r1.first_non_trunc_pos as u32)
+                } else {
+                    a1.end_0based()
+                        .saturating_sub(seed_sum_r1.first_non_trunc_pos as u32 + k_u32)
+                };
+                let g2 = if !a2.is_rc {
+                    a2.pos_0based
+                        .saturating_add(seed_sum_r2.first_non_trunc_pos as u32)
+                } else {
+                    a2.end_0based()
+                        .saturating_sub(seed_sum_r2.first_non_trunc_pos as u32 + k_u32)
+                };
+                g1.abs_diff(g2) >= disjoint_step_u32
+            };
         if extra_strong_pairs >= 2
-            || (second_pair_sc == 0
-                && seed_sum_r1.is_trunc_dominated()
-                && seed_sum_r2.is_trunc_dominated())
+            || (seed_sum_r1.is_trunc_dominated()
+                && seed_sum_r2.is_trunc_dominated()
+                && !pair_has_distinct_unique_flanks)
         {
             mq = mq.min(3);
         } else if extra_strong_pairs == 1 {
@@ -2303,7 +2369,10 @@ pub fn align_paired_reads(
             ) {
                 let mut a1_c = a1.clone();
                 let psc = a1_c.score + a2.score;
-                let mq = a1_c.mapq.min(45);
+                let mut mq = a1_c.mapq.min(45);
+                if seed_sum_r1.is_trunc_dominated() {
+                    mq = mq.min(3);
+                }
                 a1_c.mapq = mq;
                 a2.mapq = mq;
                 let fs = a1_c.pos_0based.min(a2.pos_0based);
@@ -2334,7 +2403,10 @@ pub fn align_paired_reads(
             ) {
                 let mut a2_c = a2.clone();
                 let psc = a1.score + a2_c.score;
-                let mq = a2_c.mapq.min(45);
+                let mut mq = a2_c.mapq.min(45);
+                if seed_sum_r2.is_trunc_dominated() {
+                    mq = mq.min(3);
+                }
                 a1.mapq = mq;
                 a2_c.mapq = mq;
                 let fs = a1.pos_0based.min(a2_c.pos_0based);
@@ -2576,7 +2648,7 @@ fn align_best_from_clusters(
     best.map(|mut b| {
         b.second_best_score = second_best;
         let mut mq = compute_mapq(b.score, second_best, max_possible, near_ties);
-        if has_unexamined_strong || (second_best == 0 && seed_summary.is_trunc_dominated()) {
+        if has_unexamined_strong || seed_summary.is_trunc_dominated() {
             mq = mq.min(3);
         }
         b.mapq = mq;
@@ -2891,5 +2963,334 @@ mod tests {
             !clip_tail_may_have_wide_indel(&junk_q, win_ref, &fake_h, 0, 10, &cfg),
             "10 bp poly-G adapter clip tail should skip BAND=24"
         );
+    }
+
+    #[test]
+    fn test_truncated_repeat_single_snp_disjoint_seed_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("rep_1snp.fa");
+        let didx_path = dir.path().join("rep_1snp.didx");
+
+        let bases = *b"ACGT";
+        let mut seq = Vec::with_capacity(80_000);
+        let mut st = 0xAAAA_BBBB_CCCC_DDDDu64;
+        for _ in 0..80_000 {
+            st = mix64(st);
+            seq.push(bases[(st & 3) as usize]);
+        }
+        let rep_unit = seq[500..800].to_vec();
+        for copy in 0..25usize {
+            let off = 2_000 + copy * 2_500;
+            seq[off..off + 300].copy_from_slice(&rep_unit);
+        }
+        let flip = |b: u8| match b {
+            b'A' => b'G',
+            b'C' => b'T',
+            b'G' => b'A',
+            _ => b'C',
+        };
+        let copy0 = 2_000usize;
+        seq[copy0 + 50] = flip(seq[copy0 + 50]);
+        seq[copy0 + 230] = flip(seq[copy0 + 230]);
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &IndexBuildConfig {
+                max_occ: 8,
+                embed_grch38_metadata: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+        let cfg = AlignConfig::default();
+        let mut sc = AlignScratch::new();
+
+        let r1_1snp = &seq[copy0..copy0 + 100];
+        let r2_pure_rep = revcomp(&rep_unit[150..250]);
+        let r2_1snp = revcomp(&seq[copy0 + 180..copy0 + 280]);
+
+        let ss_r1 = collect_seed_clusters(
+            &didx,
+            r1_1snp,
+            &cfg,
+            &mut sc.mins,
+            &mut sc.raw_hits_r1,
+            &mut sc.cands_r1,
+        );
+        let ss_r2 = collect_seed_clusters(
+            &didx,
+            &r2_1snp,
+            &cfg,
+            &mut sc.mins_r2,
+            &mut sc.raw_hits_r2,
+            &mut sc.cands_r2,
+        );
+        assert!(ss_r1.is_trunc_dominated(), "expected R1 trunc-dominated: {ss_r1:?}");
+        assert!(ss_r2.is_trunc_dominated(), "expected R2 trunc-dominated: {ss_r2:?}");
+
+        // 2a: SE 100 bp 1-SNP in 25-copy truncated repeat -> MAPQ <= 3
+        match align_single_read(&didx, r1_1snp, &cfg, &mut sc) {
+            SingleAlignOutcome::Mapped(a) => {
+                assert!(a.mapq <= 3, "SE 1-SNP repeat must cap MAPQ <= 3, got {}", a.mapq);
+            }
+            SingleAlignOutcome::Unmapped => panic!("expected mapped"),
+        }
+
+        // 2b: PE R1=1-SNP, R2=pure repeat (mate rescue) -> MAPQ <= 3
+        match align_paired_reads(&didx, r1_1snp, &r2_pure_rep, &cfg, &mut sc) {
+            PairedAlignOutcome::Concordant { pair_mapq, .. } => {
+                assert!(
+                    pair_mapq <= 3,
+                    "PE 1-SNP + pure-repeat mate rescue must cap MAPQ <= 3, got {pair_mapq}"
+                );
+            }
+            other => panic!("expected concordant, got {other:?}"),
+        }
+
+        // 2c: PE R1=1-SNP, R2=1-SNP (both truncation-dominated)
+        match align_paired_reads(&didx, r1_1snp, &r2_1snp, &cfg, &mut sc) {
+            PairedAlignOutcome::Concordant { pair_mapq, .. } => {
+                assert!(
+                    pair_mapq <= 3,
+                    "PE both-mates 1-SNP truncated repeat must cap MAPQ <= 3, got {pair_mapq}"
+                );
+            }
+            other => panic!("expected concordant, got {other:?}"),
+        }
+
+        // 2d: Unique Alu-flank anchor (45–50 bp unique + 100–105 bp repeat) rescuing a pure-repeat mate
+        //     must NOT be crushed to MAPQ <= 3 whenever the anchor itself maps uniquely (DR2-P1-2).
+        for unique_bp in [45usize, 50] {
+            let mut crushed = 0usize;
+            for copy in 1..=10usize {
+                let alu_start = 2_000 + copy * 2_500;
+                let r1_flank = &seq[alu_start - unique_bp..alu_start - unique_bp + 150];
+                let r2_alu = revcomp(&seq[alu_start + 140..alu_start + 290]);
+                let solo_mq = match align_single_read(&didx, r1_flank, &cfg, &mut sc) {
+                    SingleAlignOutcome::Mapped(a) => a.mapq,
+                    SingleAlignOutcome::Unmapped => 0,
+                };
+                if solo_mq >= 30 {
+                    match align_paired_reads(&didx, r1_flank, &r2_alu, &cfg, &mut sc) {
+                        PairedAlignOutcome::Concordant { pair_mapq, .. } if pair_mapq >= 30 => {}
+                        _ => crushed += 1,
+                    }
+                }
+            }
+            assert_eq!(
+                crushed, 0,
+                "unique {unique_bp}bp Alu-flank anchor must not be crushed in mate rescue"
+            );
+        }
+    }
+
+    #[test]
+    fn test_trunc_dominated_cap_not_bypassed_by_weak_decoy() {
+        // DR4-P1-1: adding a weak diverged 26th repeat copy (`second_best > 0`) must NOT bypass
+        // the `is_trunc_dominated()` MAPQ <= 3 cap on SE or concordant PE reads.
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("trunc_decoy.fa");
+        let didx_path = dir.path().join("trunc_decoy.didx");
+
+        let bases = *b"ACGT";
+        let mut st = 0x3333_4444_5555_6666u64;
+        let mut chr1: Vec<u8> = (0..200_000)
+            .map(|_| {
+                st = mix64(st);
+                bases[(st & 3) as usize]
+            })
+            .collect();
+        let mut rst = 0xCAFE_BABE_1234_5678u64;
+        let rep: Vec<u8> = (0..400)
+            .map(|_| {
+                rst = mix64(rst);
+                bases[(rst & 3) as usize]
+            })
+            .collect();
+        for i in 0..25usize {
+            let off = 5_000 + i * 5_000;
+            chr1[off..off + 400].copy_from_slice(&rep);
+        }
+        let flip = |b: u8| match b {
+            b'A' => b'G',
+            b'C' => b'T',
+            b'G' => b'A',
+            _ => b'C',
+        };
+        let c0 = 5_000usize;
+        chr1[c0 + 200] = flip(chr1[c0 + 200]);
+
+        let mut decoy = chr1[c0..c0 + 400].to_vec();
+        for &p in &[140usize, 155, 245, 260, 270] {
+            decoy[p] = flip(decoy[p]);
+        }
+        chr1[170_000..170_400].copy_from_slice(&decoy);
+
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&chr1).unwrap();
+            writeln!(f).unwrap();
+        }
+        build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &IndexBuildConfig {
+                max_occ: 12,
+                embed_grch38_metadata: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+        let cfg = AlignConfig {
+            max_seed_occ: 12,
+            ..AlignConfig::default()
+        };
+        let mut sc = AlignScratch::new();
+
+        let r1 = &chr1[c0 + 100..c0 + 250];
+        let r2 = revcomp(&chr1[c0 + 150..c0 + 300]);
+
+        match align_single_read(&didx, r1, &cfg, &mut sc) {
+            SingleAlignOutcome::Mapped(a) => {
+                assert!(a.second_best_score > 0, "weak decoy must produce second_best > 0");
+                assert!(
+                    a.mapq <= 3,
+                    "SE trunc-dominated repeat + weak decoy must stay MAPQ <= 3, got {}",
+                    a.mapq
+                );
+            }
+            SingleAlignOutcome::Unmapped => panic!("expected SE mapped"),
+        }
+
+        match align_paired_reads(&didx, r1, &r2, &cfg, &mut sc) {
+            PairedAlignOutcome::Concordant {
+                pair_second_best,
+                pair_mapq,
+                ..
+            } => {
+                assert!(
+                    pair_second_best > 0,
+                    "weak decoy must produce pair_second_best > 0"
+                );
+                assert!(
+                    pair_mapq <= 3,
+                    "PE trunc-dominated repeat + weak decoy must stay pair_mapq <= 3, got {pair_mapq}"
+                );
+            }
+            other => panic!("expected PE concordant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_concordant_pe_distinct_outer_unique_flanks_recover_str_mapq() {
+        // DR4-P2-1: paired 75 bp reads spanning a 60 bp truncated repeat (e.g., CODIS STR) with
+        // unique 30 bp outer 5' flanks on both sides must recover high MAPQ even when each mate
+        // individually is `is_trunc_dominated()`.
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("str_flank.fa");
+        let didx_path = dir.path().join("str_flank.didx");
+
+        let bases = *b"ACGT";
+        let mut st = 0x7777_8888_1111_2222u64;
+        let mut chr1: Vec<u8> = (0..120_000)
+            .map(|_| {
+                st = mix64(st);
+                bases[(st & 3) as usize]
+            })
+            .collect();
+        // Plant 25 copies of a 65 bp repeat (exceeding max_occ = 8) so the repeat core is truncated
+        let mut rst = 0x55AA_33CC_9911_77EEu64;
+        let str_core: Vec<u8> = (0..65)
+            .map(|_| {
+                rst = mix64(rst);
+                bases[(rst & 3) as usize]
+            })
+            .collect();
+        for i in 0..25usize {
+            let off = 4_000 + i * 4_000;
+            chr1[off..off + 65].copy_from_slice(&str_core);
+        }
+
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&chr1).unwrap();
+            writeln!(f).unwrap();
+        }
+        build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &IndexBuildConfig {
+                max_occ: 8,
+                embed_grch38_metadata: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+        let cfg = AlignConfig {
+            max_seed_occ: 8,
+            ..AlignConfig::default()
+        };
+        let mut sc = AlignScratch::new();
+
+        // Fragment spanning copy #5: [20 bp unique left][65 bp truncated repeat][20 bp unique right] = 105 bp
+        let rep_start = 4_000 + 5 * 4_000;
+        let frag = &chr1[rep_start - 20..rep_start + 65 + 20];
+        let r1 = &frag[..75];
+        let r2 = revcomp(&frag[frag.len() - 75..]);
+
+        let ss_r1 = collect_seed_clusters(
+            &didx,
+            r1,
+            &cfg,
+            &mut sc.mins,
+            &mut sc.raw_hits_r1,
+            &mut sc.cands_r1,
+        );
+        let ss_r2 = collect_seed_clusters(
+            &didx,
+            &r2,
+            &cfg,
+            &mut sc.mins_r2,
+            &mut sc.raw_hits_r2,
+            &mut sc.cands_r2,
+        );
+        assert!(ss_r1.is_trunc_dominated(), "R1 individually trunc-dominated: {ss_r1:?}");
+        assert!(ss_r2.is_trunc_dominated(), "R2 individually trunc-dominated: {ss_r2:?}");
+        assert!(ss_r1.has_outer_unique_flank(), "R1 must have outer 5' unique flank: {ss_r1:?}");
+        assert!(ss_r2.has_outer_unique_flank(), "R2 must have outer 5' unique flank: {ss_r2:?}");
+
+        match align_paired_reads(&didx, r1, &r2, &cfg, &mut sc) {
+            PairedAlignOutcome::Concordant {
+                frag_start,
+                frag_end,
+                pair_mapq,
+                ..
+            } => {
+                assert_eq!(frag_start, (rep_start - 20) as u32);
+                assert_eq!(frag_end, (rep_start + 65 + 20) as u32);
+                assert!(
+                    pair_mapq >= 50,
+                    "concordant PE spanning truncated repeat with distinct outer unique flanks must recover high MAPQ, got {pair_mapq}"
+                );
+            }
+            other => panic!("expected concordant PE, got {other:?}"),
+        }
     }
 }

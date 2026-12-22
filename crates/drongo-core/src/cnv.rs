@@ -1088,8 +1088,10 @@ pub fn call_dna_cnv_from_bins(
             } else {
                 f64::NAN
             };
-            let est_cn = ((ploidy * 2.0_f64.powf(med_l2r) - 2.0 * (1.0 - purity)) / purity.max(0.2))
-                .clamp(0.0, 20.0);
+            let eff_ploidy = purity * ploidy + 2.0 * (1.0 - purity);
+            let est_cn = ((eff_ploidy * 2.0_f64.powf(med_l2r) - 2.0 * (1.0 - purity))
+                / purity.max(0.2))
+            .clamp(0.0, 20.0);
             let altered = dom_state.is_altered()
                 && (med_l2r.abs() >= 0.25
                     || (dom_state == CnvState::CnLoh && het_n >= 5 && mean_baf >= 0.72)
@@ -1336,7 +1338,9 @@ fn call_focal_25kb_events(
                             continue;
                         }
 
-                        let est_cn = ((ploidy * 2.0_f64.powf(mean_bg_l2r) - 2.0 * (1.0 - purity))
+                        let eff_ploidy = purity * ploidy + 2.0 * (1.0 - purity);
+                        let est_cn = ((eff_ploidy * 2.0_f64.powf(mean_bg_l2r)
+                            - 2.0 * (1.0 - purity))
                             / purity.max(0.2))
                         .max(0.0);
                         let is_ecdna = est_cn >= 8.0
@@ -1415,7 +1419,9 @@ fn call_focal_25kb_events(
                     if mean_bg_l2r <= -1.8 && mean_all_l2r <= -1.5 && flank_drop >= 1.2 {
                         let region_start = bins_25k[off + start_k].start;
                         let region_end = bins_25k[off + end_k - 1].end;
-                        let est_cn = ((ploidy * 2.0_f64.powf(mean_bg_l2r) - 2.0 * (1.0 - purity))
+                        let eff_ploidy = purity * ploidy + 2.0 * (1.0 - purity);
+                        let est_cn = ((eff_ploidy * 2.0_f64.powf(mean_bg_l2r)
+                            - 2.0 * (1.0 - purity))
                             / purity.max(0.2))
                         .clamp(0.0, 1.0);
                         events.push(FocalCnvCall {
@@ -1971,5 +1977,69 @@ mod tests {
         assert!((ev_dip[0].est_cn - 8.0).abs() < 0.3, "diploid est_cn={}", ev_dip[0].est_cn);
         assert!((ev_tri[0].est_cn - 12.0).abs() < 0.4, "triploid est_cn={}", ev_tri[0].est_cn);
         assert!((ev_imp[0].est_cn - 14.0).abs() < 0.5, "impure est_cn={}", ev_imp[0].est_cn);
+
+        // 3. Impure high-ploidy tumor (purity=0.5, ploidy=4.0 -> mixture ploidy = 3.0):
+        //    On a 4x focal amplicon (`log2R = 2.0`), exact inverse is `(3.0 * 4 - 1.0) / 0.5 = 22.0`
+        //    (NOT `(4.0 * 4 - 1.0) / 0.5 = 30.0` from raw tumor ploidy!).
+        let (_, ev_imp_tetra) = call_focal_25kb_events(
+            &didx,
+            bins_25k,
+            &chrom_25k_off,
+            &counts_25k,
+            &counts_25k,
+            &empty_baf,
+            &[],
+            false,
+            0.5,
+            4.0,
+            &CnvConfig::default(),
+        );
+        assert_eq!(ev_imp_tetra.len(), 1);
+        let expected_cn = ((3.0 * 2.0_f64.powf(ev_imp_tetra[0].offpeak_log2r) - 1.0) / 0.5).max(0.0);
+        assert!(
+            (ev_imp_tetra[0].est_cn - expected_cn).abs() < 1e-6,
+            "impure tetraploid focal est_cn={} != exact mixture inverse {}",
+            ev_imp_tetra[0].est_cn,
+            expected_cn
+        );
+
+        // Also verify arm-level `est_cn` matches exact mixture-ploidy inverse when `purity < 1 && ploidy != 2`
+        let bins_100k = didx.cnv_bins_100k();
+        let mut c100 = vec![0u32; bins_100k.len()];
+        for (i, b) in bins_100k.iter().enumerate() {
+            c100[i] = match b.chrom_id {
+                0 => 133, // HemDel
+                1 => 200, // Neutral
+                _ => 300, // Gain
+            };
+        }
+        let bg: u64 = c100.iter().map(|&x| x as u64).sum();
+        let rep_mix = call_dna_cnv_from_bins(
+            &didx,
+            &c100,
+            &counts_25k,
+            &counts_25k,
+            bg,
+            false,
+            None,
+            None,
+            &[],
+            &CnvConfig::default(),
+        );
+        let eff_p = rep_mix.estimated_purity * rep_mix.estimated_ploidy
+            + 2.0 * (1.0 - rep_mix.estimated_purity);
+        for arm in &rep_mix.arms {
+            let exact = ((eff_p * 2.0_f64.powf(arm.median_log2r)
+                - 2.0 * (1.0 - rep_mix.estimated_purity))
+                / rep_mix.estimated_purity.max(0.2))
+            .clamp(0.0, 20.0);
+            assert!(
+                (arm.est_cn - exact).abs() < 1e-6,
+                "arm {} est_cn={} != exact mixture inverse {}",
+                arm.arm,
+                arm.est_cn,
+                exact
+            );
+        }
     }
 }

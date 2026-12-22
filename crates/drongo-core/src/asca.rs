@@ -67,7 +67,11 @@ fn map_genomic_pos_to_raw_read(
                     if qi >= read_len {
                         return None;
                     }
-                    let dist_end = qi.min(read_len.saturating_sub(1 + qi));
+                    let aligned_start = aln.left_clip as usize;
+                    let aligned_end = read_len.saturating_sub(aln.right_clip as usize);
+                    let dist_left = qi.saturating_sub(aligned_start);
+                    let dist_right = aligned_end.saturating_sub(1 + qi);
+                    let dist_end = dist_left.min(dist_right);
                     let raw_idx = if !aln.is_rc { qi } else { read_len - 1 - qi };
                     return Some((raw_idx, dist_end));
                 }
@@ -206,7 +210,14 @@ pub fn wasp_verify_paired(
     }
 
     let no_sec = pair_second_best == 0;
-    let cond1 = ed1 <= 16 || ed2 <= 16 || r1.indels > 0 || r2.indels > 0;
+    let cond1 = ed1 <= 16
+        || ed2 <= 16
+        || r1.indels > 0
+        || r2.indels > 0
+        || r1.left_clip > 0
+        || r1.right_clip > 0
+        || r2.left_clip > 0
+        || r2.right_clip > 0;
     let cond2 = pair_mapq < 45 || (pair_second_best > 0 && pair_score - pair_second_best <= 12);
     let needs_realign = cond1
         || cond2
@@ -239,9 +250,26 @@ pub fn wasp_verify_paired(
                 f_mq >= 20
                     && f1.chrom_id == r1.chrom_id
                     && f1.pos_0based == r1.pos_0based
+                    && f1.ref_len == r1.ref_len
                     && f2.pos_0based == r2.pos_0based
+                    && f2.ref_len == r2.ref_len
                     && f1.is_rc == r1.is_rc
                     && f2.is_rc == r2.is_rc
+                    && resolved.iter().enumerate().all(|(bit, &(meta, _, _))| {
+                        if (mask & (1usize << bit)) == 0 {
+                            return true;
+                        }
+                        let r1_cov =
+                            map_genomic_pos_to_raw_read(r1, flip1.len(), meta.pos_0based).is_some();
+                        let r2_cov =
+                            map_genomic_pos_to_raw_read(r2, flip2.len(), meta.pos_0based).is_some();
+                        (!r1_cov
+                            || map_genomic_pos_to_raw_read(&f1, flip1.len(), meta.pos_0based)
+                                .is_some())
+                            && (!r2_cov
+                                || map_genomic_pos_to_raw_read(&f2, flip2.len(), meta.pos_0based)
+                                    .is_some())
+                    })
             }
             _ => false,
         };
@@ -275,7 +303,7 @@ pub fn wasp_verify_single(
         return true;
     }
     let no_sec = aln.second_best_score == 0;
-    let cond1 = ed <= 16 || aln.indels > 0;
+    let cond1 = ed <= 16 || aln.indels > 0 || aln.left_clip > 0 || aln.right_clip > 0;
     let cond2 =
         aln.mapq < 45 || (aln.second_best_score > 0 && aln.score - aln.second_best_score <= 12);
     let needs_realign = cond1
@@ -298,7 +326,13 @@ pub fn wasp_verify_single(
                 f.mapq >= 20
                     && f.chrom_id == aln.chrom_id
                     && f.pos_0based == aln.pos_0based
+                    && f.ref_len == aln.ref_len
                     && f.is_rc == aln.is_rc
+                    && resolved.iter().enumerate().all(|(bit, &(meta, _, _))| {
+                        (mask & (1usize << bit)) == 0
+                            || map_genomic_pos_to_raw_read(&f, flip.len(), meta.pos_0based)
+                                .is_some()
+                    })
             }
             SingleAlignOutcome::Unmapped => false,
         };
@@ -870,5 +904,164 @@ mod tests {
         assert_eq!(rep.snps[0].pos_1based, 22_501);
         assert!(rep.snps[0].significant);
         assert!(rep.snps[0].fdr < 0.01);
+    }
+
+    #[test]
+    fn test_wasp_soft_clipped_read_triggers_realign_symmetrically() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("wasp_clip.fa");
+        let didx_path = dir.path().join("wasp_clip.didx");
+
+        let bases = *b"ACGT";
+        let mut seq = Vec::with_capacity(40_000);
+        let mut st = 0xCAFE_BABE_9999_1111u64;
+        for _ in 0..40_000 {
+            st = mix64(st);
+            seq.push(bases[(st & 3) as usize]);
+        }
+        seq[15_000] = b'A';
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&seq).unwrap();
+            writeln!(f).unwrap();
+        }
+        build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &IndexBuildConfig {
+                embed_grch38_metadata: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+        let cfg = AlignConfig::default();
+        let mut sc = AlignScratch::new();
+        let meta = TrackedSiteMeta {
+            site_idx: 0,
+            fp_idx: 0,
+            pos_0based: 15_000,
+            ref_2b: 0,
+            alt_2b: 2,
+            maf: 0.5,
+            is_chrx_non_par: false,
+        };
+        let flip = |b: u8| match b {
+            b'A' => b'G',
+            b'C' => b'T',
+            b'G' => b'A',
+            _ => b'C',
+        };
+        // 20 bp mismatched left soft-clip + 130 bp matching [14_999..15_129]; SNP 15_000 is 1 bp past clip!
+        let mut sc_ref: Vec<u8> = (0..20).map(|i| flip(seq[14_999 - 20 + i])).collect();
+        sc_ref.extend_from_slice(&seq[14_999..15_129]);
+        let SingleAlignOutcome::Mapped(ar) = align_single_read(&didx, &sc_ref, &cfg, &mut sc) else {
+            panic!("expected clipped REF read to map");
+        };
+        assert_eq!(ar.pos_0based, 14_999);
+        assert_eq!(ar.left_clip, 20);
+        // Flipping REF->ALT shifts the soft-clip past pos 15_000; WASP must trigger & reject REF!
+        assert!(
+            !wasp_verify_single(&didx, &ar, &sc_ref, &[(meta, false, false)], &cfg, &mut sc),
+            "WASP must trigger on left soft-clipped read near SNP and drop unilateral REF allele"
+        );
+
+        // Right-clipped SE + PE (`[130 bp ref][20 bp junk]`, SNP 2 bp before right aligned end)
+        let r_snp = 15_127u32;
+        let r_ref_b = seq[r_snp as usize];
+        let r_alt_b = flip(r_ref_b);
+        let r_meta = TrackedSiteMeta {
+            site_idx: 1,
+            fp_idx: 1,
+            pos_0based: r_snp,
+            ref_2b: drongo_index::seq::base_to_2bit(r_ref_b),
+            alt_2b: drongo_index::seq::base_to_2bit(r_alt_b),
+            maf: 0.5,
+            is_chrx_non_par: false,
+        };
+        let mut r_clip_ref = seq[15_000..15_130].to_vec();
+        for i in 0..20 {
+            r_clip_ref.push(flip(seq[15_130 + i]));
+        }
+        let SingleAlignOutcome::Mapped(ar_r) = align_single_read(&didx, &r_clip_ref, &cfg, &mut sc)
+        else {
+            panic!("expected right-clipped REF read to map");
+        };
+        assert_eq!(ar_r.pos_0based, 15_000);
+        assert!(ar_r.right_clip >= 18);
+        assert!(
+            !wasp_verify_single(&didx, &ar_r, &r_clip_ref, &[(r_meta, false, false)], &cfg, &mut sc),
+            "WASP SE must reject right-clipped REF when flipped ALT clips past the SNP"
+        );
+
+        let mut r2_rev = seq[15_200..15_350].to_vec();
+        r2_rev.reverse();
+        for b in &mut r2_rev {
+            *b = match *b {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            };
+        }
+        if let PairedAlignOutcome::Concordant {
+            r1: pr1,
+            r2: pr2,
+            pair_score,
+            pair_second_best,
+            pair_mapq,
+            ..
+        } = align_paired_reads(&didx, &r_clip_ref, &r2_rev, &cfg, &mut sc)
+        {
+            assert!(
+                !wasp_verify_paired(
+                    &didx,
+                    &pr1,
+                    &r_clip_ref,
+                    &pr2,
+                    &r2_rev,
+                    pair_score,
+                    pair_second_best,
+                    pair_mapq,
+                    &[(r_meta, false, false)],
+                    &cfg,
+                    &mut sc,
+                ),
+                "WASP PE must reject right-clipped REF when flipped ALT clips past the SNP"
+            );
+        } else {
+            panic!("expected right-clipped PE read to align concordantly");
+        }
+
+        // Both-end-clipped SE (`[20 bp junk][110 bp ref][20 bp junk]`, SNP 2 bp before right end)
+        let b_snp = 15_107u32;
+        let b_ref_b = seq[b_snp as usize];
+        let b_alt_b = flip(b_ref_b);
+        let b_meta = TrackedSiteMeta {
+            site_idx: 2,
+            fp_idx: 2,
+            pos_0based: b_snp,
+            ref_2b: drongo_index::seq::base_to_2bit(b_ref_b),
+            alt_2b: drongo_index::seq::base_to_2bit(b_alt_b),
+            maf: 0.5,
+            is_chrx_non_par: false,
+        };
+        let mut both_ref: Vec<u8> = (0..20).map(|i| flip(seq[15_000 - 20 + i])).collect();
+        both_ref.extend_from_slice(&seq[15_000..15_110]);
+        for i in 0..20 {
+            both_ref.push(flip(seq[15_110 + i]));
+        }
+        let SingleAlignOutcome::Mapped(ar_b) = align_single_read(&didx, &both_ref, &cfg, &mut sc)
+        else {
+            panic!("expected both-end-clipped REF read to map");
+        };
+        assert!(ar_b.left_clip >= 18 && ar_b.right_clip >= 18);
+        assert!(
+            !wasp_verify_single(&didx, &ar_b, &both_ref, &[(b_meta, false, false)], &cfg, &mut sc),
+            "WASP SE must reject both-end-clipped REF when flipped ALT clips past the SNP"
+        );
     }
 }

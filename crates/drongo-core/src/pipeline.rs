@@ -185,6 +185,48 @@ struct NativeSpikeInAcc {
     insert_sum: u64,
 }
 
+/// Deduplicatable 18-locus forensic STR observation collected during Pass 1.
+#[derive(Copy, Clone, Debug)]
+struct StrObsEvent {
+    /// Local index in `ChunkResult::frags`, or `u32::MAX` for low-MAPQ AMEL reads gated by `dedup_key`.
+    frag_local_idx: u32,
+    dedup_key: u64,
+    locus_idx: u16,
+    allele_code: u16,
+    max_len: u16,
+}
+
+#[inline]
+fn drain_str_events(
+    str_idx: &StrProfilerIndex,
+    tmp_str: &mut StrAccum,
+    frag_local_idx: u32,
+    dedup_key: u64,
+    amel_only: bool,
+    out: &mut Vec<StrObsEvent>,
+) {
+    for (li, map) in tmp_str.allele_counts.iter_mut().enumerate() {
+        let mlen = tmp_str.max_frag_len[li];
+        if !map.is_empty() {
+            if !amel_only || str_idx.loci[li].is_amel {
+                for (&code, &cnt) in map.iter() {
+                    for _ in 0..cnt {
+                        out.push(StrObsEvent {
+                            frag_local_idx,
+                            dedup_key,
+                            locus_idx: li as u16,
+                            allele_code: code,
+                            max_len: mlen,
+                        });
+                    }
+                }
+            }
+            map.clear();
+        }
+        tmp_str.max_frag_len[li] = 0;
+    }
+}
+
 struct ChunkResult {
     total_pairs: u64,
     mapped_pairs: u64,
@@ -199,8 +241,9 @@ struct ChunkResult {
     site_events: Vec<SiteObsEvent>,
     /// Deduplicatable SNV/indel observations collected during Pass 1.
     var_events: Vec<VarObsEvent>,
+    /// Deduplicatable 18-locus STR observations gated on PCR dedup in `reduce_chunk`.
+    str_events: Vec<StrObsEvent>,
     microbial_acc: MicrobialAccum,
-    str_acc: StrAccum,
 }
 
 /// Fixed Rayon sub-chunk granularity (independent of thread count -> strict `-t 1 == -t 16`!).
@@ -215,6 +258,9 @@ struct MergeState {
     var_pileup: VariantPileup,
     microbial_acc: MicrobialAccum,
     str_acc: StrAccum,
+    /// Unified STR molecule dedup set `(locus_idx, dedup_key)` across all MAPQ bands
+    /// so PCR duplicates spanning `cfg.min_mapq` are never double-counted.
+    str_seen_keys: FxHashSet<(u16, u64)>,
     total_pairs: u64,
     mapped_pairs: u64,
     concordant_pairs: u64,
@@ -241,7 +287,6 @@ impl MergeState {
         self.adapter_trimmed += cr.adapter_trimmed;
         self.polyg_trimmed += cr.polyg_trimmed;
         self.microbial_acc.merge_from(cr.microbial_acc);
-        self.str_acc.merge_from(&cr.str_acc);
         for (cid, dkey, flen) in cr.spikein_frags {
             let sp = didx.get_str(chroms[cid as usize].canonical_name);
             let acc = if let Some(existing) = self.native_spikein.get_mut(sp) {
@@ -260,8 +305,10 @@ impl MergeState {
             self.circular_rf_pairs
                 .extend(cr.circular_rf.into_iter().take(room));
         }
-        // Track which local fragments survived dedup so site_events & var_events have ZERO dup bias
-        let has_ev = !cr.site_events.is_empty() || !cr.var_events.is_empty();
+        // Track which local fragments survived dedup so site_events, var_events & str_events have ZERO dup bias
+        let has_ev = !cr.site_events.is_empty()
+            || !cr.var_events.is_empty()
+            || !cr.str_events.is_empty();
         if has_ev {
             self.kept_starts_buf.clear();
             self.kept_starts_buf.resize(cr.frags.len(), u32::MAX);
@@ -318,6 +365,26 @@ impl MergeState {
                 }
             }
         }
+        if !cr.str_events.is_empty() {
+            for se in cr.str_events {
+                let keep = if !enable_dedup {
+                    true
+                } else {
+                    let main_ok = se.frag_local_idx == u32::MAX
+                        || self.kept_starts_buf[se.frag_local_idx as usize] != u32::MAX;
+                    main_ok && self.str_seen_keys.insert((se.locus_idx, se.dedup_key))
+                };
+                if keep {
+                    let li = se.locus_idx as usize;
+                    *self.str_acc.allele_counts[li]
+                        .entry(se.allele_code)
+                        .or_insert(0) += 1;
+                    if se.max_len > self.str_acc.max_frag_len[li] {
+                        self.str_acc.max_frag_len[li] = se.max_len;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -351,9 +418,10 @@ fn process_paired_subchunk(
         circular_rf: Vec::new(),
         site_events: Vec::new(),
         var_events: Vec::new(),
+        str_events: Vec::new(),
         microbial_acc: MicrobialAccum::new(num_taxa),
-        str_acc: StrAccum::new(str_idx.loci.len()),
     };
+    let mut tmp_str = StrAccum::new(str_idx.loci.len());
     let chroms = didx.chroms();
 
     for i in start..end {
@@ -417,7 +485,47 @@ fn process_paired_subchunk(
                         continue;
                     }
                 }
-                // Observe 18 forensic STR loci (AMEL allows MAPQ >= 0; autosomal requires MAPQ >= 10)
+                let umi = chunk.r1.umi(i);
+                let dedup_key = paired_fragment_key(
+                    r1.chrom_id,
+                    r1.unclipped_5p(),
+                    r2.unclipped_5p(),
+                    is_f1r2,
+                    umi,
+                );
+                if pair_mapq < cfg.min_mapq {
+                    // Preserve documented STR MAPQ floors (AMEL >= 0, autosomal >= 10) without
+                    // admitting sub-`min_mapq` fragments to `nuclear_frags`; deduplicated via
+                    // the shared `str_seen_keys` set in `reduce_chunk`.
+                    if cfg.emit_str && !str_idx.is_empty() && !c.is_chrm() {
+                        str_idx.observe_paired_fragment(
+                            &r1,
+                            s1,
+                            q1,
+                            &r2,
+                            s2,
+                            q2,
+                            pair_mapq,
+                            &mut tmp_str,
+                        );
+                        drain_str_events(
+                            str_idx,
+                            &mut tmp_str,
+                            u32::MAX,
+                            dedup_key,
+                            pair_mapq < 10,
+                            &mut res.str_events,
+                        );
+                    }
+                    continue;
+                }
+                let (left_len, right_len) = if r1.pos_0based <= r2.pos_0based {
+                    (r1.ref_len as u16, r2.ref_len as u16)
+                } else {
+                    (r2.ref_len as u16, r1.ref_len as u16)
+                };
+                let frag_local_idx = res.frags.len() as u32;
+                // Observe 18 forensic STR loci (deferred & gated on shared PCR dedup in `reduce_chunk`)
                 if cfg.emit_str && !str_idx.is_empty() && !c.is_chrm() {
                     str_idx.observe_paired_fragment(
                         &r1,
@@ -427,26 +535,17 @@ fn process_paired_subchunk(
                         s2,
                         q2,
                         pair_mapq,
-                        &mut res.str_acc,
+                        &mut tmp_str,
+                    );
+                    drain_str_events(
+                        str_idx,
+                        &mut tmp_str,
+                        frag_local_idx,
+                        dedup_key,
+                        pair_mapq < 10,
+                        &mut res.str_events,
                     );
                 }
-                if pair_mapq < cfg.min_mapq {
-                    continue;
-                }
-                let umi = chunk.r1.umi(i);
-                let dedup_key = paired_fragment_key(
-                    r1.chrom_id,
-                    r1.unclipped_5p(),
-                    r2.unclipped_5p(),
-                    is_f1r2,
-                    umi,
-                );
-                let (left_len, right_len) = if r1.pos_0based <= r2.pos_0based {
-                    (r1.ref_len as u16, r2.ref_len as u16)
-                } else {
-                    (r2.ref_len as u16, r1.ref_len as u16)
-                };
-                let frag_local_idx = res.frags.len() as u32;
                 if let Some(tr) = tracked {
                     if pair_mapq >= 20 && !c.is_chrm() {
                         let wasp_opt = if cfg.enable_wasp {
@@ -580,9 +679,10 @@ fn process_single_subchunk(
         circular_rf: Vec::new(),
         site_events: Vec::new(),
         var_events: Vec::new(),
+        str_events: Vec::new(),
         microbial_acc: MicrobialAccum::new(num_taxa),
-        str_acc: StrAccum::new(str_idx.loci.len()),
     };
+    let mut tmp_str = StrAccum::new(str_idx.loci.len());
     let chroms = didx.chroms();
 
     for i in start..end {
@@ -620,15 +720,34 @@ fn process_single_subchunk(
                     continue;
                 }
             }
-            if cfg.emit_str && !str_idx.is_empty() && !c.is_chrm() {
-                str_idx.observe_single_read(&a, s1, &mut res.str_acc);
-            }
-            if a.mapq < cfg.min_mapq {
-                continue;
-            }
             let umi = chunk.umi(i);
             let dedup_key = single_fragment_key(a.chrom_id, a.unclipped_5p(), a.is_rc, umi);
+            if a.mapq < cfg.min_mapq {
+                if cfg.emit_str && !str_idx.is_empty() && !c.is_chrm() {
+                    str_idx.observe_single_read(&a, s1, &mut tmp_str);
+                    drain_str_events(
+                        str_idx,
+                        &mut tmp_str,
+                        u32::MAX,
+                        dedup_key,
+                        a.mapq < 10,
+                        &mut res.str_events,
+                    );
+                }
+                continue;
+            }
             let frag_local_idx = res.frags.len() as u32;
+            if cfg.emit_str && !str_idx.is_empty() && !c.is_chrm() {
+                str_idx.observe_single_read(&a, s1, &mut tmp_str);
+                drain_str_events(
+                    str_idx,
+                    &mut tmp_str,
+                    frag_local_idx,
+                    dedup_key,
+                    a.mapq < 10,
+                    &mut res.str_events,
+                );
+            }
             if let Some(tr) = tracked {
                 if a.mapq >= 20 && !c.is_chrm() {
                     let wasp_opt = if cfg.enable_wasp {
@@ -772,6 +891,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
         var_pileup: VariantPileup::new(),
         microbial_acc: MicrobialAccum::new(num_taxa),
         str_acc: StrAccum::new(str_idx.loci.len()),
+        str_seen_keys: FxHashSet::default(),
         total_pairs: 0,
         mapped_pairs: 0,
         concordant_pairs: 0,
@@ -1111,6 +1231,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
         mut var_pileup,
         microbial_acc,
         str_acc,
+        str_seen_keys: _,
         total_pairs,
         mapped_pairs,
         concordant_pairs,
@@ -2226,6 +2347,95 @@ mod tests {
         assert_eq!(
             noqc_map.get("Mycoplasma_Status").map(String::as_str),
             Some("Skipped")
+        );
+    }
+
+    #[test]
+    fn test_1d_pipeline_str_gated_by_pcr_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("str_dedup.fa");
+        let didx_path = dir.path().join("str_dedup.didx");
+        let r1_path = dir.path().join("r1.fq");
+        let r2_path = dir.path().join("r2.fq");
+        let out_prefix = dir.path().join("out_atac");
+
+        let bases = *b"ACGT";
+        let mut chr11 = Vec::with_capacity(2_200_000);
+        let mut st = 0x7777_8888_9999_AAAAu64;
+        for _ in 0..2_200_000 {
+            st = mix64(st);
+            chr11.push(bases[(st & 3) as usize]);
+        }
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr11").unwrap();
+            f.write_all(&chr11).unwrap();
+            writeln!(f).unwrap();
+        }
+        build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &IndexBuildConfig {
+                embed_grch38_metadata: true,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+        let loc = didx
+            .str_loci()
+            .first()
+            .expect("expected TH01 embedded on 2.2 Mb chr11");
+        let rs = loc.repeat_start as usize;
+        let re = loc.repeat_end as usize;
+        let frag_s = rs - 30;
+        let frag_e = re + 30;
+        let s1 = &chr11[frag_s..frag_s + 75];
+        let s2 = revcomp(&chr11[frag_e - 75..frag_e]);
+        let qual = "I".repeat(75);
+        {
+            let mut f1 = File::create(&r1_path).unwrap();
+            let mut f2 = File::create(&r2_path).unwrap();
+            for i in 0..20 {
+                writeln!(f1, "@DUP{i}/1").unwrap();
+                f1.write_all(s1).unwrap();
+                writeln!(f1, "\n+\n{qual}").unwrap();
+                writeln!(f2, "@DUP{i}/2").unwrap();
+                f2.write_all(&s2).unwrap();
+                writeln!(f2, "\n+\n{qual}").unwrap();
+            }
+        }
+        let mut cfg =
+            ProfileConfig::for_assay(r1_path, Some(r2_path), out_prefix, AssayPreset::Atac);
+        cfg.enable_builtin_qc = false;
+        cfg.emit_cnv = false;
+        cfg.emit_variants = false;
+        let res = run_profile(&didx, &cfg).unwrap();
+        assert_eq!(res.qc.complexity.distinct_fragments, 1);
+        let str_rep = res.str_report.as_ref().expect("STR report expected");
+        assert_eq!(
+            str_rep.calls[0].spanning_reads, 1,
+            "20 identical PCR duplicates must contribute 1 deduplicated STR read, got {}",
+            str_rep.calls[0].spanning_reads
+        );
+        assert_eq!(str_rep.calls[0].status, "Insufficient_Depth");
+
+        // Also verify autosomal STR floor (`MAPQ >= 10`) is preserved even when `pair_mapq < cfg.min_mapq`,
+        // without admitting sub-`min_mapq` fragments to `nuclear_frags` AND while still deduplicating!
+        let mut cfg_hi_mq = cfg.clone();
+        cfg_hi_mq.out_prefix = dir.path().join("out_atac_himq");
+        cfg_hi_mq.min_mapq = 61; // strictly above max MAPQ 60, so all pairs fall into `10 <= MAPQ < min_mapq`
+        let res_hi = run_profile(&didx, &cfg_hi_mq).unwrap();
+        assert_eq!(
+            res_hi.qc.complexity.distinct_fragments, 0,
+            "sub-min_mapq fragments must not enter nuclear_frags"
+        );
+        let str_hi = res_hi.str_report.as_ref().expect("STR report expected");
+        assert_eq!(
+            str_hi.calls[0].spanning_reads, 1,
+            "autosomal STR at 10 <= MAPQ < min_mapq must be counted and deduplicated to 1"
         );
     }
 }

@@ -636,16 +636,10 @@ pub fn call_str_genotypes(index: &StrProfilerIndex, acc: &StrAccum) -> StrProfil
             }
         }
 
-        let (a1_c, a2_c) = best_gt;
-        let s1 = *counts.get(&a1_c).unwrap_or(&0);
-        let s2 = if a1_c == a2_c {
-            0
-        } else {
-            *counts.get(&a2_c).unwrap_or(&0)
-        };
+        let (mut a1_c, mut a2_c) = best_gt;
 
-        // Check for 3rd/4th genuine alleles (cross-contamination / triploidy) above stutter expectation
-        let mut extras: Vec<String> = Vec::new();
+        // Check for genuine additional alleles above stutter expectation
+        let mut extra_codes: Vec<(u16, u32)> = Vec::new();
         for &(obs, cnt) in &hist {
             if obs == a1_c || obs == a2_c {
                 continue;
@@ -656,11 +650,39 @@ pub fn call_str_genotypes(index: &StrProfilerIndex, acc: &StrAccum) -> StrProfil
                 1
             };
             if cnt >= 2 && cnt > exp_stutter * 2 && (cnt as f64) / (total as f64) >= 0.10 {
-                extras.push(format_str_allele(obs, false));
+                extra_codes.push((obs, cnt));
             }
         }
 
-        let is_multi = !extras.is_empty();
+        // If the diploid balanced-0.5/0.5 model collapsed an imbalanced 2-allele het (e.g., long-allele
+        // dropout) to homozygous `a1_c == a2_c`, promote the strongest non-stutter extra allele into
+        // `a2_c` rather than misreporting `"A,A,B"` as a 3-allele `MultiAllelic_Mixture`.
+        if a1_c == a2_c && !extra_codes.is_empty() {
+            let (promoted, _) = extra_codes.remove(0);
+            if promoted < a1_c {
+                a2_c = a1_c;
+                a1_c = promoted;
+            } else {
+                a2_c = promoted;
+            }
+            // Re-filter remaining extras in case one is minus-1 stutter of the newly promoted allele
+            let stutter_cap = (((total as f64) * 0.10).ceil() as u32) * 2;
+            extra_codes.retain(|&(obs, cnt)| obs + 10 != promoted || cnt > stutter_cap);
+        }
+
+        let s1 = *counts.get(&a1_c).unwrap_or(&0);
+        let s2 = if a1_c == a2_c {
+            0
+        } else {
+            *counts.get(&a2_c).unwrap_or(&0)
+        };
+        let extras: Vec<String> = extra_codes
+            .iter()
+            .map(|&(obs, _)| format_str_allele(obs, false))
+            .collect();
+
+        // Only flag `MultiAllelic_Mixture` when >= 3 distinct non-stutter alleles are present
+        let is_multi = a1_c != a2_c && !extras.is_empty();
         if is_multi {
             multi_allelic_loci += 1;
         }
@@ -775,6 +797,7 @@ pub fn run_str_merge(
         .map(|l| (l.name.as_str(), l.locus_idx))
         .collect();
     let mut pooled = StrAccum::new(idx.loci.len());
+    let mut max_spanable_by_locus: Vec<Option<u32>> = vec![None; idx.loci.len()];
 
     for p in str_tsvs {
         let f = File::open(p).map_err(|e| DrongoError::io_path(p, e))?;
@@ -792,6 +815,15 @@ pub fn run_str_merge(
                 continue;
             };
             let is_amel = idx.loci[li].is_amel;
+            if !is_amel {
+                let ms_tok = cols[9].trim();
+                if ms_tok != "NA" {
+                    if let Ok(v) = ms_tok.parse::<u32>() {
+                        max_spanable_by_locus[li] =
+                            Some(max_spanable_by_locus[li].map_or(v, |prev| prev.max(v)));
+                    }
+                }
+            }
             if cols[11] != "." {
                 for tok in cols[11].split(',') {
                     if let Some((al_s, cnt_s)) = tok.split_once(':') {
@@ -806,7 +838,12 @@ pub fn run_str_merge(
         }
     }
 
-    let rep = call_str_genotypes(&idx, &pooled);
+    let mut rep = call_str_genotypes(&idx, &pooled);
+    for (call, &mx_opt) in rep.calls.iter_mut().zip(max_spanable_by_locus.iter()) {
+        if let Some(mx) = mx_opt {
+            call.max_spanable_allele = mx.to_string();
+        }
+    }
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -972,6 +1009,39 @@ mod tests {
         let rep_mix = call_str_genotypes(&idx, &acc);
         assert_eq!(rep_mix.calls[0].status, "MultiAllelic_Mixture");
         assert_eq!(rep_mix.multi_allelic_loci, 1);
+
+        // Imbalanced 2-allele het (length dropout) must promote minor allele into `a2` rather than
+        // calling `"10,10,14"` `MultiAllelic_Mixture`!
+        for &(pairs, exp_call, exp_s1, exp_s2) in &[
+            (&[(100u16, 88u32), (140, 12)][..], "10,14", 88u32, 12u32),
+            (&[(140, 25), (150, 75)][..], "14,15", 25, 75),
+            (&[(120, 22), (180, 3)][..], "12,18", 22, 3),
+        ] {
+            let mut imb = StrAccum::new(1);
+            imb.max_frag_len[0] = 150;
+            for &(k, v) in pairs {
+                imb.allele_counts[0].insert(k, v);
+            }
+            let r = call_str_genotypes(&idx, &imb);
+            assert_eq!(r.calls[0].call_str, exp_call);
+            assert_eq!(r.calls[0].status, "Called");
+            assert_eq!(r.calls[0].extra_alleles, ".");
+            assert_eq!(r.calls[0].support_a1, exp_s1);
+            assert_eq!(r.calls[0].support_a2, exp_s2);
+            assert_eq!(r.multi_allelic_loci, 0);
+        }
+
+        // Imbalanced 3-allele mixture (even if ML picks hom 10,10) must promote 14 and still flag 18!
+        let mut tri = StrAccum::new(1);
+        tri.max_frag_len[0] = 150;
+        tri.allele_counts[0].insert(100, 74);
+        tri.allele_counts[0].insert(140, 13);
+        tri.allele_counts[0].insert(180, 13);
+        let r_tri = call_str_genotypes(&idx, &tri);
+        assert_eq!(r_tri.calls[0].call_str, "10,14,18");
+        assert_eq!(r_tri.calls[0].status, "MultiAllelic_Mixture");
+        assert_eq!(r_tri.multi_allelic_loci, 1);
+        assert_eq!(rep_mix.multi_allelic_loci, 1);
     }
 
     #[test]
@@ -983,5 +1053,62 @@ mod tests {
         let q_r = vec![b'I'; right.len()];
         let stitched = stitch_overlapping_pair(left, &q_l, right, &q_r).unwrap();
         assert_eq!(stitched.as_slice(), frag);
+    }
+
+    #[test]
+    fn test_str_merge_preserves_max_spanable_allele() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("chr11_merge.fa");
+        let didx_path = dir.path().join("chr11_merge.didx");
+        let bases = *b"ACGT";
+        let mut chr11 = Vec::with_capacity(2_200_000);
+        let mut st = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..2_200_000 {
+            st = drongo_index::seq::mix64(st);
+            chr11.push(bases[(st & 3) as usize]);
+        }
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr11").unwrap();
+            f.write_all(&chr11).unwrap();
+            writeln!(f).unwrap();
+        }
+        drongo_index::build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &drongo_index::IndexBuildConfig {
+                embed_grch38_metadata: true,
+                ..drongo_index::IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+        let t1 = dir.path().join("lib1.str.tsv");
+        let t2 = dir.path().join("lib2.str.tsv");
+        let t3 = dir.path().join("lib3.str.tsv");
+        let tm = dir.path().join("merged.str.tsv");
+        std::fs::write(
+            &t1,
+            "#Sample\tL1\nLocus\tChrom\tCall\tAllele1\tAllele2\tExtra_Alleles\tSpanning_Reads\tSupport_A1\tSupport_A2\tMax_Spanable_Allele\tStatus\tAllele_Histogram\nTH01\tchr11\t6,6\t6\t6\t.\t5\t5\t0\t42\tCalled\t6:5\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &t2,
+            "#Sample\tL2\nLocus\tChrom\tCall\tAllele1\tAllele2\tExtra_Alleles\tSpanning_Reads\tSupport_A1\tSupport_A2\tMax_Spanable_Allele\tStatus\tAllele_Histogram\nTH01\tchr11\t9.3,9.3\t9.3\t9.3\t.\t5\t5\t0\t48\tCalled\t9.3:5\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &t3,
+            "#Sample\tL3\nLocus\tChrom\tCall\tAllele1\tAllele2\tExtra_Alleles\tSpanning_Reads\tSupport_A1\tSupport_A2\tMax_Spanable_Allele\tStatus\tAllele_Histogram\nTH01\tchr11\tUncalled\t.\t.\t.\t0\t0\t0\tNA\tInsufficient_Depth\t.\n",
+        )
+        .unwrap();
+        let (rep_m, _) = run_str_merge(&didx, &[t1, t2, t3], &tm, "MERGED", None).unwrap();
+        let th01 = rep_m.calls.iter().find(|c| c.name == "TH01").unwrap();
+        assert_eq!(th01.call_str, "6,9.3");
+        assert_eq!(th01.max_spanable_allele, "48");
+        let txt = std::fs::read_to_string(&tm).unwrap();
+        assert!(txt.contains("TH01\tchr11\t6,9.3\t6\t9.3\t.\t10\t5\t5\t48\tCalled"));
     }
 }
