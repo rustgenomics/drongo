@@ -76,6 +76,10 @@ enum Commands {
     },
 
     /// Single-pass zero-BAM chromatin profiling directly from paired-end or single-end FASTQs.
+    ///
+    /// Computes peak-caller-free `Signal_QC_Status` automatically (declared `--assay input`/`igg`
+    /// controls emit `Control_Exempt`; `--assay wgs`/`hic`/`microc` emit `Not_Applicable`). For
+    /// paired Target-vs-IgG/Input background equivalence checks, run `drongo compare --case <target> --control <igg>`.
     Profile {
         /// Path to `.didx v1` whole-genome index.
         #[arg(short = 'x', long = "index")]
@@ -95,7 +99,7 @@ enum Commands {
         /// Optional sample name (defaults to `-o` basename).
         #[arg(long = "sample-name")]
         sample_name: Option<String>,
-        /// Assay preset (`atac`, `cutrun`, `cuttag`, `chip`, `wgs`, `hic`, `microc`, `hichip`; default `atac`).
+        /// Assay preset (`atac`, `cutrun`, `cuttag`, `chip`, `input`, `igg`, `wgs`, `hic`, `microc`, `hichip`; default `atac`).
         #[arg(long = "assay", default_value = "atac")]
         assay: String,
         /// Override Tn5 shift mode (`classical`, `symmetric`, `none`; defaults from `--assay`).
@@ -104,7 +108,7 @@ enum Commands {
         /// Optional external peaks BED (`LanceOtron`/`MACS3`/`SEACR`) for FRiP & scoped variant/ASCA calling.
         #[arg(long = "peaks")]
         peaks: Option<PathBuf>,
-        /// Override minimum MAPQ for nuclear fragment retention (defaults from `--assay`: 30 for ATAC/ChIP, 20 for CUT&RUN/CUT&Tag/WGS).
+        /// Override minimum MAPQ for nuclear fragment retention (defaults from `--assay`: 30 for ATAC/ChIP, 20 for CUT&RUN/CUT&Tag/Input/IgG/WGS).
         #[arg(long = "min-mapq")]
         min_mapq: Option<u8>,
         /// Override minimum trimmed read length in bp (defaults from `--assay`: 30 for ATAC, 25 otherwise).
@@ -182,6 +186,9 @@ enum Commands {
         /// Skip writing 4DN BGZF `.pairs.gz` in 3D conformation modes.
         #[arg(long = "no-pairs", default_value_t = false)]
         no_pairs: bool,
+        /// Exit with code 2 after writing all outputs if `Signal_QC_Status` is a `FAIL_*` verdict (e.g. `FAIL_FLAT_BACKGROUND`). Default is warn-only (exit 0); never fails on `PASS`, `WARN_*`, `Control_Exempt`, or `Not_Applicable`.
+        #[arg(long = "fail-on-bad-qc", default_value_t = false)]
+        fail_on_bad_qc: bool,
     },
 
     /// Build a canonical `.gann v1` (`GENANN01`) annotation database (gnomAD + DepMap genotypes + microbial/spike-in/vector k-mers) shared across Drongo, Loris, and Spurfowl.
@@ -297,12 +304,12 @@ enum Commands {
         min_bq: u8,
     },
 
-    /// Paired Case-vs-Control chromatin comparison (same-donor check, differential variants/CNV/ASCA, and spike-in/CPM signal shift).
+    /// Paired Case-vs-Control chromatin comparison (same-donor check, Target-vs-IgG/Input equivalence QC `Top500_Log2FC_vs_IgG`/`Bin1kb_Corr_vs_IgG`/`IgG_Comparison_Status`, differential variants/CNV/ASCA, and spike-in/CPM signal shift).
     Compare {
-        /// Case `drongo profile` output prefix (e.g. treatment / drug-resistant / tumor).
+        /// Case `drongo profile` output prefix (e.g. target IP, treatment, drug-resistant, or tumor).
         #[arg(long = "case")]
         case: PathBuf,
-        /// Control `drongo profile` output prefix (e.g. vehicle / parental / matched normal).
+        /// Control `drongo profile` output prefix (e.g. matched IgG/Input control, vehicle, parental, or matched normal).
         #[arg(long = "control")]
         control: PathBuf,
         /// Output prefix (writes `.compare_{summary,variants,cnv,asca}.tsv` and `.compare_signal.tsv.gz`).
@@ -320,7 +327,7 @@ enum Commands {
     },
 }
 
-fn run(cli: Cli) -> drongo_core::Result<()> {
+fn run(cli: Cli) -> drongo_core::Result<u8> {
     if let Some(t) = cli.threads {
         if t > 0 {
             let _ = rayon::ThreadPoolBuilder::new().num_threads(t).build_global();
@@ -400,7 +407,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 stats.num_str_loci,
                 stats.num_reg_hotspots,
             );
-            Ok(())
+            Ok(0)
         }
 
         Commands::InspectIndex { index, verify_crc } => {
@@ -429,7 +436,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 h.num_str_loci,
                 h.num_reg_hotspots,
             );
-            Ok(())
+            Ok(0)
         }
 
         Commands::Profile {
@@ -468,10 +475,11 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             emit_allele_pairs,
             max_hic_mem_mb,
             no_pairs,
+            fail_on_bad_qc,
         } => {
             let assay_preset = AssayPreset::parse(&assay).ok_or_else(|| {
                 DrongoError::InvalidParam(format!(
-                    "invalid --assay '{assay}' (expected atac|cutrun|cuttag|chip|wgs|hic|microc|hichip)"
+                    "invalid --assay '{assay}' (expected atac|cutrun|cuttag|chip|input|igg|wgs|hic|microc|hichip)"
                 ))
             })?;
             let walks = WalksPolicy::parse(&walks_policy).ok_or_else(|| {
@@ -600,7 +608,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 );
             } else {
                 println!(
-                    "Drongo {} ({}) done in {:.2}s | pairs={} conc={:.1}% chrM={:.2}% | uniq_frags={} NRF={:.3} PBC1={:.3} | med_ins={}bp NFR={:.2} TSS={:.2} FRiP={:.3} (win={}) | sex={}{}{}",
+                    "Drongo {} ({}) done in {:.2}s | pairs={} conc={:.1}% chrM={:.2}% | uniq_frags={} NRF={:.3} PBC1={:.3} | med_ins={}bp NFR={:.2} TSS={:.2} FRiP={:.3} (win={}) | sig_qc={} (SNR={:.2} JSD={:.3}) | sex={}{}{}",
                     q.sample_name,
                     q.assay.as_str(),
                     q.elapsed_secs,
@@ -619,12 +627,26 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                     q.tss_enrichment,
                     q.internal_window_frip,
                     q.internal_windows_count,
+                    q.signal_qc.status.as_str(),
+                    q.signal_qc.top500_snr,
+                    q.signal_qc.detrended_jsd,
                     res.sex_qc.inferred_sex,
                     fp_str,
                     sp_str,
                 );
             }
-            Ok(())
+            if fail_on_bad_qc && q.signal_qc.status.is_fail() {
+                eprintln!(
+                    "[drongo profile] --fail-on-bad-qc triggered (exit 2): sample={} assay={} Signal_QC_Status={} (Top500_SNR={:.2}, Detrended_JSD={:.3}). All output files have been written.",
+                    q.sample_name,
+                    q.assay.as_str(),
+                    q.signal_qc.status.as_str(),
+                    q.signal_qc.top500_snr,
+                    q.signal_qc.detrended_jsd,
+                );
+                return Ok(2);
+            }
+            Ok(0)
         }
 
         Commands::BuildDb {
@@ -667,7 +689,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 stats.num_microbial_kmers,
                 stats.num_microbial_kmers_subtracted_human,
             );
-            Ok(())
+            Ok(0)
         }
 
         Commands::InspectDb {
@@ -705,7 +727,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                     b.ref_sites_checked
                 );
             }
-            Ok(())
+            Ok(0)
         }
 
         Commands::StrMerge {
@@ -743,7 +765,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                     m.loci_compared
                 );
             }
-            Ok(())
+            Ok(0)
         }
 
         Commands::CohortQc {
@@ -769,7 +791,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 stats.num_same_donor_pairs,
                 stats.num_flagged_swaps,
             );
-            Ok(())
+            Ok(0)
         }
 
         Commands::Qc {
@@ -846,7 +868,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 t0.elapsed().as_secs_f64(),
                 paths.qc_tsv.display(),
             );
-            Ok(())
+            Ok(0)
         }
 
         Commands::Compare {
@@ -863,7 +885,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
             cfg.min_control_dp = min_control_dp;
             let s = run_compare(&cfg)?;
             println!(
-                "Compared {} vs {} -> {}.compare_* | kinship={} (conc={:.3}, opp_hom={:.3}, n={}) | vars(acq={}, exp={}, lost={}, shared={}) | acq_cnv_arms={} | sig_dASCA={} | signal[{}](tested={}, gained={}, lost={})",
+                "Compared {} vs {} -> {}.compare_* | kinship={} (conc={:.3}, opp_hom={:.3}, n={}) | igg_qc={} (log2FC={:+.2}, r={:.3}) | vars(acq={}, exp={}, lost={}, shared={}) | acq_cnv_arms={} | sig_dASCA={} | signal[{}](tested={}, gained={}, lost={})",
                 s.case_name,
                 s.control_name,
                 out.display(),
@@ -871,6 +893,9 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 s.kinship_concordance,
                 s.kinship_opp_hom_rate,
                 s.kinship_shared_sites,
+                s.igg_qc_status,
+                s.top500_log2fc_vs_igg,
+                s.bin1kb_corr_vs_igg,
                 s.acquired_variants,
                 s.expanded_variants,
                 s.lost_variants,
@@ -882,7 +907,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
                 s.signal_regions_gained,
                 s.signal_regions_lost,
             );
-            Ok(())
+            Ok(0)
         }
     }
 }
@@ -890,7 +915,7 @@ fn run(cli: Cli) -> drongo_core::Result<()> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
@@ -1086,5 +1111,202 @@ mod tests {
         assert_eq!(lines.len(), 2, "expected 2-line horizontal .qc.tsv");
         assert!(lines[0].starts_with("Sample\tTotal_Fragments\t"));
         assert!(lines[1].starts_with("SYNTH_QC\t"));
+    }
+
+    fn extract_qc_col(qc_tsv: &str, col_name: &str) -> String {
+        let mut lines = qc_tsv.lines();
+        let header: Vec<&str> = lines.next().expect("missing header").split('\t').collect();
+        let values: Vec<&str> = lines.next().expect("missing row").split('\t').collect();
+        let idx = header
+            .iter()
+            .position(|&h| h == col_name)
+            .unwrap_or_else(|| panic!("missing column '{col_name}' in header"));
+        values[idx].to_owned()
+    }
+
+    fn revcomp_bytes(seq: &[u8]) -> String {
+        seq.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' => 'T',
+                b'C' => 'G',
+                b'G' => 'C',
+                b'T' => 'A',
+                _ => 'N',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_input_igg_control_exempt_and_fail_on_bad_qc_exit_code() {
+        // 1. CLI parsing for --assay input, --assay igg, and --fail-on-bad-qc
+        for (a, expected) in [("input", AssayPreset::Input), ("igg", AssayPreset::Igg)] {
+            let cli = Cli::try_parse_from([
+                "drongo",
+                "profile",
+                "-x",
+                "idx.didx",
+                "-1",
+                "r1.fq",
+                "-o",
+                "out",
+                "--assay",
+                a,
+                "--fail-on-bad-qc",
+            ])
+            .unwrap();
+            match cli.command {
+                Commands::Profile {
+                    assay,
+                    fail_on_bad_qc,
+                    ..
+                } => {
+                    assert_eq!(AssayPreset::parse(&assay), Some(expected));
+                    assert!(fail_on_bad_qc);
+                }
+                _ => panic!("expected Profile"),
+            }
+        }
+
+        // 2. Build a small deterministic 200 kb single-chromosome .didx
+        let dir = tempfile::tempdir().unwrap();
+        let chrom_len = 200_000usize;
+        let mut seq = Vec::with_capacity(chrom_len);
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..chrom_len {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seq.push(b"ACGT"[((state >> 62) & 3) as usize]);
+        }
+        let fa_path = dir.path().join("chr1.fa");
+        std::fs::write(
+            &fa_path,
+            format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap()),
+        )
+        .unwrap();
+
+        let didx_path = dir.path().join("toy.didx");
+        let idx_cfg = IndexBuildConfig {
+            minimizer_k: 13,
+            minimizer_w: 8,
+            max_occ: 200,
+            embed_grch38_metadata: false,
+            ..IndexBuildConfig::default()
+        };
+        build_didx_from_files(&fa_path, None, None, &didx_path, &idx_cfg).unwrap();
+
+        // Helper to emit synthetic PE FASTQ pairs from (start, frag_len) intervals
+        let write_pe_fastq = |prefix: &str, coords: &[(usize, usize)]| -> (PathBuf, PathBuf) {
+            let r1p = dir.path().join(format!("{prefix}_R1.fq"));
+            let r2p = dir.path().join(format!("{prefix}_R2.fq"));
+            let mut s1 = String::new();
+            let mut s2 = String::new();
+            let rlen = 60usize;
+            let qual = "I".repeat(rlen);
+            for (i, &(st, flen)) in coords.iter().enumerate() {
+                let end = (st + flen).min(chrom_len);
+                let r1_seq = std::str::from_utf8(&seq[st..st + rlen]).unwrap();
+                let r2_seq = revcomp_bytes(&seq[end - rlen..end]);
+                s1.push_str(&format!("@r{i}/1\n{r1_seq}\n+\n{qual}\n"));
+                s2.push_str(&format!("@r{i}/2\n{r2_seq}\n+\n{qual}\n"));
+            }
+            std::fs::write(&r1p, s1).unwrap();
+            std::fs::write(&r2p, s2).unwrap();
+            (r1p, r2p)
+        };
+
+        // Flat background library: 350 distinct fragments spaced evenly across chr1
+        let flat_coords: Vec<(usize, usize)> = (0..350)
+            .map(|i| (1_000 + i * 550, 150 + (i % 40)))
+            .collect();
+        let (flat_r1, flat_r2) = write_pe_fastq("flat", &flat_coords);
+
+        // Peaked library: 10 sharp multi-start peaks (30 distinct frags each) + 80 background frags
+        let mut peak_coords = Vec::new();
+        for p in 0..10 {
+            let center = 10_000 + p * 18_000;
+            for j in 0..30 {
+                let st = center + (j * 5);
+                let flen = 120 + (j % 35);
+                peak_coords.push((st, flen));
+            }
+        }
+        for i in 0..80 {
+            peak_coords.push((2_000 + i * 2_400, 140 + (i % 30)));
+        }
+        let (peak_r1, peak_r2) = write_pe_fastq("peak", &peak_coords);
+
+        let run_case = |name: &str, r1: &PathBuf, r2: &PathBuf, assay: &str, fail_flag: bool| -> (u8, PathBuf) {
+            let out = dir.path().join(name);
+            let mut args = vec![
+                "drongo",
+                "-t",
+                "2",
+                "profile",
+                "-x",
+                didx_path.to_str().unwrap(),
+                "-1",
+                r1.to_str().unwrap(),
+                "-2",
+                r2.to_str().unwrap(),
+                "-o",
+                out.to_str().unwrap(),
+                "--assay",
+                assay,
+                "--no-qc",
+                "--no-str",
+                "--no-cnv",
+                "--no-variants",
+            ];
+            if fail_flag {
+                args.push("--fail-on-bad-qc");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            let code = run(cli).unwrap();
+            (code, out)
+        };
+
+        // A. Flat ChIP without --fail-on-bad-qc -> exit 0 (warn-only), status FAIL_FLAT_BACKGROUND
+        let (code_warn, out_warn) = run_case("flat_chip_warn", &flat_r1, &flat_r2, "chip", false);
+        assert_eq!(code_warn, 0, "default profile must be warn-only (exit 0)");
+        let qc_warn = std::fs::read_to_string(format!("{}.qc.tsv", out_warn.display())).unwrap();
+        assert_eq!(extract_qc_col(&qc_warn, "Signal_QC_Status"), "FAIL_FLAT_BACKGROUND");
+
+        // B. Flat ChIP with --fail-on-bad-qc -> exit 2 AFTER writing all output files
+        let (code_fail, out_fail) = run_case("flat_chip_fail", &flat_r1, &flat_r2, "chip", true);
+        assert_eq!(code_fail, 2, "--fail-on-bad-qc must exit 2 on FAIL_FLAT_BACKGROUND");
+        for suffix in [".qc.tsv", ".chromatin_qc.tsv", ".fragments.bed.gz"] {
+            let p = PathBuf::from(format!("{}{}", out_fail.display(), suffix));
+            assert!(p.exists(), "output {} must still be written before exit 2", p.display());
+            assert!(
+                std::fs::metadata(&p).unwrap().len() > 0,
+                "output {} must be non-empty before exit 2",
+                p.display()
+            );
+        }
+        let qc_fail = std::fs::read_to_string(format!("{}.qc.tsv", out_fail.display())).unwrap();
+        assert_eq!(extract_qc_col(&qc_fail, "Signal_QC_Status"), "FAIL_FLAT_BACKGROUND");
+
+        // C. Declared --assay input and --assay igg with --fail-on-bad-qc -> Control_Exempt & exit 0
+        for (name, assay_str) in [("flat_input", "input"), ("flat_igg", "igg")] {
+            let (code_ctrl, out_ctrl) = run_case(name, &flat_r1, &flat_r2, assay_str, true);
+            assert_eq!(
+                code_ctrl, 0,
+                "--assay {assay_str} must never trigger --fail-on-bad-qc exit 2"
+            );
+            let qc_ctrl = std::fs::read_to_string(format!("{}.qc.tsv", out_ctrl.display())).unwrap();
+            assert_eq!(
+                extract_qc_col(&qc_ctrl, "Signal_QC_Status"),
+                "Control_Exempt",
+                "--assay {assay_str} must emit Control_Exempt"
+            );
+        }
+
+        // D. Peaked CUT&RUN with --fail-on-bad-qc -> PASS & exit 0
+        let (code_pass, out_pass) = run_case("peak_cutrun", &peak_r1, &peak_r2, "cutrun", true);
+        assert_eq!(code_pass, 0, "PASS library must exit 0 even with --fail-on-bad-qc");
+        let qc_pass = std::fs::read_to_string(format!("{}.qc.tsv", out_pass.display())).unwrap();
+        assert_eq!(extract_qc_col(&qc_pass, "Signal_QC_Status"), "PASS");
     }
 }

@@ -14,8 +14,8 @@ description = "Core zero-BAM chromatin & 3D Hi-C/Micro-C/HiChIP profiling engine
 [dependencies]
 bytemuck.workspace = true
 crc32fast.workspace = true
-drongo-align = { version = "0.4.0", path = "../drongo-align" }
-drongo-index = { version = "0.4.0", path = "../drongo-index" }
+drongo-align = { version = "0.4.1", path = "../drongo-align" }
+drongo-index = { version = "0.4.1", path = "../drongo-index" }
 flate2.workspace = true
 genomics-anno.workspace = true
 genomics-core.workspace = true

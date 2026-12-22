@@ -19,7 +19,7 @@ description: >-
 
 # Drongo Zero-BAM Chromatin & 3D-Genome Workflow
 
-**Drongo** (`v0.3.11`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+**Drongo** (`v0.4.1`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 ## Scope & Tool Selection
 
@@ -94,15 +94,16 @@ drongo inspect-db -d grch38.gann -x grch38.didx --verify-crc
 
 ### Assay Presets (`--assay`)
 
-| Preset | Tn5 Shift | Default `min_mapq` | Primary Output | CNV Background |
-|---|---|---|---|---|
-| `atac` | `+4/−5` (`classical`) | `30` | `.fragments.bed.gz` | Off-peak background |
-| `cutrun` | `none` | `20` | `.fragments.bed.gz` (auto spike-in tracks) | Off-peak background |
-| `cuttag` | `+4/−5` (`classical`) | `20` | `.fragments.bed.gz` (auto spike-in tracks) | Off-peak background |
-| `chip` | `none` | `30` | `.fragments.bed.gz` | Off-peak background |
-| `wgs` | `none` | `20` | `.fragments.bed.gz` | All fragments |
-| `hic` *(validated)* / `microc` | `none` | `20` | 4DN `.pairs.gz` + `.hic_qc.tsv` + `.ps_curve.tsv` + `.trans_hubs.tsv` | Streaming anchors |
-| `hichip` | `none` | `20` | 4DN `.pairs.gz` + 1D `.fragments.bed.gz` / tracks | Off-peak 1D anchors |
+| Preset | Tn5 Shift | Default `min_mapq` | Primary Output | CNV Background | `Signal_QC_Status` |
+|---|---|---|---|---|---|
+| `atac` | `+4/−5` (`classical`) | `30` | `.fragments.bed.gz` | Off-peak background | Evaluated (`PASS` / `WARN_*` / `FAIL_FLAT_BACKGROUND`) |
+| `cutrun` | `none` | `20` | `.fragments.bed.gz` (auto spike-in tracks) | Off-peak background | Evaluated (`PASS` / `WARN_*` / `FAIL_FLAT_BACKGROUND`) |
+| `cuttag` | `+4/−5` (`classical`) | `20` | `.fragments.bed.gz` (auto spike-in tracks) | Off-peak background | Evaluated (`PASS` / `WARN_*` / `FAIL_FLAT_BACKGROUND`) |
+| `chip` | `none` | `30` | `.fragments.bed.gz` | Off-peak background | Evaluated (+ ChIP-only `ChIP_NSC` / `ChIP_RSC`) |
+| `input` / `igg` | `none` | `20` | `.fragments.bed.gz` | All fragments | `Control_Exempt` (never `FAIL_FLAT_BACKGROUND`) |
+| `wgs` (`dna`) | `none` | `20` | `.fragments.bed.gz` | All fragments | `Not_Applicable` |
+| `hic` *(validated)* / `microc` | `none` | `10` | 4DN `.pairs.gz` + `.hic_qc.tsv` + `.ps_curve.tsv` + `.trans_hubs.tsv` | Streaming anchors | `Not_Applicable` |
+| `hichip` | `none` | `10` | 4DN `.pairs.gz` + 1D `.fragments.bed.gz` / tracks | Off-peak 1D anchors | Evaluated on 1D anchors |
 
 ### Common Commands
 
@@ -145,6 +146,7 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progres
 
 ### Key `profile` Flags
 - **QC & DB selection:** omit `-d` for built-in QC; pass `-d`/`--db <.gann>` for full override; pass `--no-qc` (without `-d`) to disable built-in QC (`FP_Status=Skipped`, `Contam_Status=Skipped`, `Mycoplasma_Status=Skipped`).
+- **Peak-caller-free `Signal_QC_Status` & CI gating:** computed automatically in `< 50 ms` (`Top500_SNR`, 125 kb sliding-median CNV-/amplicon-detrended `Detrended_JSD`, ChIP-only `ChIP_NSC`/`ChIP_RSC`, `Top500_Promoter_Frac` open-chromatin leakage check). Use `--assay input` or `--assay igg` for declared controls (`Control_Exempt`). Default is warn-only (`exit 0`); pass `--fail-on-bad-qc` to write all outputs first and then exit with code `2` if `Signal_QC_Status` is a `FAIL_*` verdict (never exits `2` on `PASS`, `WARN_*`, `Control_Exempt`, or `Not_Applicable`). Reproducible ENCODE calibration harness: `scripts/calibrate_signal_qc_encode.sh` (`MAX_READS=3000000` fast `< 2 GB` mode by default; `MAX_READS=0` for full depth).
 - **UMI & trimming:** `--umi-mode none|colon|underscore|tag|auto` (default `none`), `--no-dedup`, `--no-adapter-trim`, `--keep-chrm`.
 - **Tracks & spike-ins:** `--emit-bedgraph`, `--emit-bigwig`, `--signal-mode fragment|cutsite`, `--track-norm cpm|spikein|raw|auto`, `--spikein-species auto|none|ecoli|yeast|dm6`, `--min-spikein-reads 500`.
 - **Peaks & module toggles:** `--peaks <bed[.gz]>`, `--fp-min-dp 3`, `--no-fragments`, `--no-str`, `--no-cnv`, `--no-variants`, `--no-wasp`.
@@ -167,7 +169,7 @@ drongo str-merge \
   --str-db cellosaurus_str.tsv \
   -o results/pooled.str.tsv
 
-# Paired Case-vs-Control comparison (same-donor check, differential variants/CNV/ASCA/signal)
+# Paired Case-vs-Control comparison (same-donor check, split-half Target-vs-IgG/Input equivalence QC, differential variants/CNV/ASCA/signal)
 drongo compare \
   --case results/RESISTANT \
   --control results/PARENTAL \
@@ -175,9 +177,13 @@ drongo compare \
   --kinship-min-dp 5 \
   --min-control-dp 10 \
   -o results/RES_vs_PAR
+
+# Paired Target-vs-IgG/Input equivalence check (emits Top500_Log2FC_vs_IgG, Bin1kb_Corr_vs_IgG, IgG_Comparison_Status in .compare_summary.tsv)
+drongo compare --case results/CUTRUN_TARGET --control results/CUTRUN_IgG -o results/TARGET_vs_IgG
 ```
 
 - Lower `--kinship-min-dp` to `1`–`3` when linking ultra-shallow CUT&RUN `IgG` / `HA` or ChIP libraries in `cohort-qc`.
+- Paired Target-vs-IgG/Input background equivalence is performed via `drongo compare` (using odd/even split-half cross-validated top-500 enrichment and genome-wide 1 kb bin correlation); `drongo profile` remains strictly single-sample.
 
 ---
 
@@ -185,8 +191,8 @@ drongo compare \
 
 | Output File | Schema & Key Fields |
 |---|---|
-| `<prefix>.qc.tsv` | **Unified 2-line deterministic horizontal TSV** (no `Elapsed_Secs`). Leading 10 suite columns: `Sample`, `Total_Fragments`, `Mapped_Pct`, `Duplicate_Pct`, `Inferred_Sex`, `Contam_Alpha`, `Contam_Status`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`, followed by 27 chromatin/Hi-C metrics (`Assay`, `Unique_Fragments`, `TSS_Enrichment`, `FRiP`, `NRF`, `PBC1`, `PBC2`, `Insert_Mean`, `Insert_Median`, `ChrM_Pct`, `FP_Sites_Covered`, `FP_Top_LOD`, `FP_Mixture`, `Mycoplasma_RPM`, `Viral_Hits`, `Cross_Species_Hits`, `Vector_Hits`, `SpikeIn_Species`, `SpikeIn_Unique_Reads`, `Emitted_Variants`, `PASS_SNVs`, `PASS_Indels`, `ASCA_Tested`, `ASCA_Sig`, `CNV_Baseline_Mode`, `CNV_Altered_Arms`, `CNV_Focal_Amplicons`). |
-| `<prefix>.chromatin_qc.tsv` | Vertical `Metric\tValue` table: fragment counts, `NRF`/`PBC1`/`PBC2`, NFR/mono-/di-/tri-nucleosome fractions, `TSS_Enrichment`, internal/external `FRiP`, and spike-in scale factor. |
+| `<prefix>.qc.tsv` | **Unified 40-column 2-line deterministic horizontal TSV** (no `Elapsed_Secs`). Leading 10 suite columns: `Sample`, `Total_Fragments`, `Mapped_Pct`, `Duplicate_Pct`, `Inferred_Sex`, `Contam_Alpha`, `Contam_Status`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`, followed by 27 chromatin/Hi-C metrics (`Assay`, `Unique_Fragments`, `TSS_Enrichment`, `FRiP`, `NRF`, `PBC1`, `PBC2`, `Insert_Mean`, `Insert_Median`, `ChrM_Pct`, `FP_Sites_Covered`, `FP_Top_LOD`, `FP_Mixture`, `Mycoplasma_RPM`, `Viral_Hits`, `Cross_Species_Hits`, `Vector_Hits`, `SpikeIn_Species`, `SpikeIn_Unique_Reads`, `Emitted_Variants`, `PASS_SNVs`, `PASS_Indels`, `ASCA_Tested`, `ASCA_Sig`, `CNV_Baseline_Mode`, `CNV_Altered_Arms`, `CNV_Focal_Amplicons`), and 3 trailing signal-QC columns (`Top500_SNR`, `Detrended_JSD`, `Signal_QC_Status`). |
+| `<prefix>.chromatin_qc.tsv` | Vertical `Metric\tValue` table: fragment counts, `NRF`/`PBC1`/`PBC2`, NFR/mono-/di-/tri-nucleosome fractions, `TSS_Enrichment`, internal/external `FRiP`, spike-in scale factor, plus 6 signal-QC rows (`Top500_SNR`, `Detrended_JSD`, `ChIP_NSC`, `ChIP_RSC`, `Top500_Promoter_Frac`, `Signal_QC_Status`). |
 | `<prefix>.hic_qc.tsv` & `.ps_curve.tsv` | 4DN pair breakdown (`UU`/`UR`/`RU`/`WW`/`MU`/`UM`/`MM`/`NU`/`UN`/`NN`), `Cis_Pct`, `Cis_GE_20kb_Pct`, `Trans_Pct`, `Duplicate_Pct`, and `log10` `P(s)` contact decay + local slope. |
 | `<prefix>.fragments.bed.gz` | Coordinate-sorted SAMv1 BGZF (`tabix`-indexable) nuclear fragments (`+4/−5` shifted on ATAC/CUT&Tag). |
 | `<prefix>.pairs.gz` | Coordinate-sorted, `±wobble`-deduped 4DN v1.0.0 BGZF contact pairs (optional `allele1`/`allele2` columns). |
@@ -195,12 +201,13 @@ drongo compare \
 | `<prefix>.fp_sites.tsv.gz` & `.fingerprint.tsv` | Standardized SAMv1 BGZF `Chrom\tPos\tGT\tVAF\tDP` (bare-chrom normalized for cross-tool kinship) and ranked DepMap/CCLE matches, 2-line mixture, reference-free contamination `Contam_Alpha`, and DNA sex dosage. |
 | `<prefix>.microbial.tsv` | Spike-ins, *Mycoplasma* (genome-breadth rRNA guard), oncogenic/lab viruses, cross-species, and 17 PerturbAtlas cassettes (`>= 1.0 RPM` index-hopping guard). |
 | `<prefix>.str.tsv` | 18-locus forensic STRs (`AMEL` + 17 ATCC/CODIS loci) with repeat-count histograms and microvariants. |
-| `<prefix>.cnv.{arms,segments,amplicons}.tsv` | 39 autosomal arms, 7-state Beta-Binomial Viterbi HMM segments/cnLOH, and 25 kb `Focal_HomDel` / `Putative_ecDNA` calls. |
+| `<prefix>.cnv.{arms,segments,amplicons}.tsv` | 39 autosomal arms, 9-state allele-specific Beta-Binomial Viterbi HMM segments/WGD/cnLOH (per-grid-point state re-optimization, `mean(CN)==ploidy`, empirical `baf_rho`, Diploid-Null LRT, sparse-BAF ATAC/ChIP fallback), and 25 kb `Focal_HomDel` / `Putative_ecDNA` calls. |
 | `<prefix>.variants.{tsv,vcf}.gz` | Accessible-region & regulatory-hotspot (`TERT`, `PLEKHS1`, `WDR74`, `SDHD`, `DPH3`, `LMO1`, `TAL1`) SNVs and left-normalized indels (BGZF VCFv4.2). |
 | `<prefix>.asca.snps.tsv.gz` | Selective whole-genome WASP allele-flip counts, calibrated `(p0_hat, rho_hat)` Beta-Binomial LRT, and BH FDR. |
 | `<out>.cohort_{qc,kinship,swaps}.tsv` | Merged cohort QC table, pairwise IBS / KING-robust `Kinship_Phi` matrix, and swap/contamination alerts. |
+| `<out>.compare_{summary,variants,cnv,asca}.tsv` & `.compare_signal.tsv.gz` | Paired Case-vs-Control outputs including split-half Target-vs-IgG/Input equivalence (`Top500_Log2FC_vs_IgG`, `Bin1kb_Corr_vs_IgG`, `IgG_Comparison_Status`). |
 
 ### Verification Reminders
-1. Inspect `.qc.tsv` and `.chromatin_qc.tsv` (or `.hic_qc.tsv`) first (`TSS_Enrichment > 6–10` on strong ATAC, `Mycoplasma_Status`, `FP_Status`, `Contam_Alpha`, `Vector_Hits`).
+1. Inspect `.qc.tsv` and `.chromatin_qc.tsv` (or `.hic_qc.tsv`) first (`Signal_QC_Status`, `Top500_SNR`, `Detrended_JSD`, `TSS_Enrichment > 6–10` on strong ATAC, `Mycoplasma_Status`, `FP_Status`, `Contam_Alpha`, `Vector_Hits`).
 2. Confirm BGZF outputs (`.fragments.bed.gz`, `.pairs.gz`, `.fp_sites.tsv.gz`, `.variants.vcf.gz`) are non-empty and intact with `gzip -t`.
 3. Never commit or leave temporary `.sra`, `.fastq.gz`, or `.gtf.gz` files in workspaces after profiling.

@@ -79,6 +79,8 @@ pub enum AssayPreset {
     CutRun,
     CutTag,
     Chip,
+    Input,
+    Igg,
     Wgs,
     Hic,
     MicroC,
@@ -92,7 +94,9 @@ impl AssayPreset {
             "cutrun" | "cut&run" | "cut-run" | "cutandrun" => Some(Self::CutRun),
             "cuttag" | "cut&tag" | "cut-tag" | "cutandtag" => Some(Self::CutTag),
             "chip" | "chip-seq" | "chipseq" => Some(Self::Chip),
-            "wgs" | "dna" | "input" => Some(Self::Wgs),
+            "input" | "chip-input" | "chip_input" => Some(Self::Input),
+            "igg" | "cutrun-igg" | "cutrun_igg" | "cuttag-igg" | "cuttag_igg" => Some(Self::Igg),
+            "wgs" | "dna" => Some(Self::Wgs),
             "hic" | "hi-c" | "arima" | "omnic" | "omni-c" => Some(Self::Hic),
             "microc" | "micro-c" => Some(Self::MicroC),
             "hichip" | "hi-chip" | "placseq" | "plac-seq" => Some(Self::HiChip),
@@ -106,6 +110,8 @@ impl AssayPreset {
             Self::CutRun => "CUT&RUN",
             Self::CutTag => "CUT&Tag",
             Self::Chip => "ChIP",
+            Self::Input => "Input",
+            Self::Igg => "IgG",
             Self::Wgs => "WGS",
             Self::Hic => "Hi-C",
             Self::MicroC => "Micro-C",
@@ -129,7 +135,7 @@ impl AssayPreset {
         match self {
             Self::Atac => 2000,
             Self::CutRun => 700,
-            Self::CutTag | Self::Chip | Self::Wgs => 1000,
+            Self::CutTag | Self::Chip | Self::Input | Self::Igg | Self::Wgs => 1000,
             Self::Hic | Self::MicroC | Self::HiChip => 750,
         }
     }
@@ -141,6 +147,8 @@ impl AssayPreset {
             Self::CutRun
             | Self::CutTag
             | Self::Chip
+            | Self::Input
+            | Self::Igg
             | Self::Wgs
             | Self::Hic
             | Self::MicroC
@@ -152,7 +160,7 @@ impl AssayPreset {
     pub const fn default_min_mapq(self) -> u8 {
         match self {
             Self::Atac | Self::Chip => 30,
-            Self::CutRun | Self::CutTag | Self::Wgs => 20,
+            Self::CutRun | Self::CutTag | Self::Input | Self::Igg | Self::Wgs => 20,
             Self::Hic | Self::MicroC | Self::HiChip => 10,
         }
     }

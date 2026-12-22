@@ -2,6 +2,16 @@
 
 All notable changes to Drongo are documented in this file.
 
+## v0.4.1
+
+- **Dedicated `--assay input` and `--assay igg` control presets (`Control_Exempt`):**
+  - Added distinct `AssayPreset::Input` and `AssayPreset::Igg` presets (`min_mapq=20`, `max_insert=1000`, `min_read_len=25`, no Tn5 shift, full-fragment background CNV like `wgs`) that emit `Signal_QC_Status = Control_Exempt` so declared Input/IgG controls are never falsely flagged `FAIL_FLAT_BACKGROUND`.
+- **Opt-in `--fail-on-bad-qc` CI gate on `drongo profile`:**
+  - Keeps default execution strictly warn-only (`exit 0`). When `--fail-on-bad-qc` is passed, `drongo profile` still completes and writes all output files first, then emits a diagnostic to `stderr` and exits with code **`2`** if `Signal_QC_Status` is a `FAIL_*` verdict (never exits `2` on `PASS`, `WARN_*`, `Control_Exempt`, or `Not_Applicable`).
+- **Calibration harness & documentation sync:**
+  - Updated `scripts/calibrate_signal_qc_encode.sh` to default `DRONGO_BIN` to `drongo`, added optional `MAX_READS` subsampled mode (default `3000000`, `< 2 GB` disk; `MAX_READS=0` for full depth), added a non-empty FASTQ guard in `fetch_fastq`, and included a declared `--assay input` control + paired `drongo compare` check.
+  - Synced `README.md`, CLI help, and `.agents/skills/drongo/SKILL.md` to `v0.4.1` (9-state CNV solver, peak-caller-free `Signal_QC_Status`, 40-column `.qc.tsv`, `--assay input`/`igg`, `--fail-on-bad-qc`, and `drongo compare` paired IgG-equivalence QC).
+
 ## v0.4.0
 
 - **Synced to `genomics-rs 0.4.5` (`genomics-core`, `genomics-qc`, `genomics-anno`).**

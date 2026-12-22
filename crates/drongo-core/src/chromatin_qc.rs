@@ -134,6 +134,8 @@ pub enum SignalQcStatus {
     WarnOpenChromatinLeakage,
     /// Flat background library lacking genuine chromatin enrichment (dead antibody / Input / IgG).
     FailFlatBackground,
+    /// Declared background control (`--assay input` or `--assay igg`); exempt from enrichment failure.
+    ControlExempt,
     /// Non-enrichment assay (`wgs`, `hic`, `microc`) where peak-enrichment QC does not apply.
     #[default]
     NotApplicable,
@@ -147,8 +149,14 @@ impl SignalQcStatus {
             Self::WarnLowComplexity => "WARN_LOW_COMPLEXITY",
             Self::WarnOpenChromatinLeakage => "WARN_OPEN_CHROMATIN_LEAKAGE",
             Self::FailFlatBackground => "FAIL_FLAT_BACKGROUND",
+            Self::ControlExempt => "Control_Exempt",
             Self::NotApplicable => "Not_Applicable",
         }
+    }
+
+    /// Returns `true` only for hard failure verdicts (`FAIL_*`) that trigger `--fail-on-bad-qc`.
+    pub const fn is_fail(self) -> bool {
+        matches!(self, Self::FailFlatBackground)
     }
 }
 
@@ -183,6 +191,17 @@ impl SignalQcMetrics {
             chip_rsc: None,
             top500_promoter_frac: 0.0,
             status: SignalQcStatus::NotApplicable,
+        }
+    }
+
+    pub const fn control_exempt() -> Self {
+        Self {
+            top500_snr: 0.0,
+            detrended_jsd: 0.0,
+            chip_nsc: None,
+            chip_rsc: None,
+            top500_promoter_frac: 0.0,
+            status: SignalQcStatus::ControlExempt,
         }
     }
 }
@@ -954,12 +973,17 @@ pub fn compute_signal_qc(
         return SignalQcMetrics::not_applicable();
     }
 
+    let is_control_exempt = matches!(assay, AssayPreset::Input | AssayPreset::Igg);
     let chroms = didx.chroms();
     let n_chroms = chroms.len();
     if n_chroms == 0 || sorted_frags.is_empty() {
-        return SignalQcMetrics {
-            status: SignalQcStatus::FailFlatBackground,
-            ..Default::default()
+        return if is_control_exempt {
+            SignalQcMetrics::control_exempt()
+        } else {
+            SignalQcMetrics {
+                status: SignalQcStatus::FailFlatBackground,
+                ..Default::default()
+            }
         };
     }
 
@@ -1357,9 +1381,13 @@ pub fn compute_signal_qc(
     let total_valid_200bp_bins: u64 = chrom_data.iter().map(|c| c.valid_200bp_bins).sum();
     let total_valid_frags: u64 = chrom_data.iter().map(|c| c.valid_frags).sum();
     if total_valid_200bp_bins == 0 || total_valid_frags < 50 {
-        return SignalQcMetrics {
-            status: SignalQcStatus::FailFlatBackground,
-            ..Default::default()
+        return if is_control_exempt {
+            SignalQcMetrics::control_exempt()
+        } else {
+            SignalQcMetrics {
+                status: SignalQcStatus::FailFlatBackground,
+                ..Default::default()
+            }
         };
     }
     let genome_400bp_mean = 2.0 * (total_valid_frags as f64) / (total_valid_200bp_bins as f64);
@@ -1611,6 +1639,7 @@ pub fn compute_signal_qc(
 
     let status = match assay {
         AssayPreset::Wgs | AssayPreset::Hic | AssayPreset::MicroC => SignalQcStatus::NotApplicable,
+        AssayPreset::Input | AssayPreset::Igg => SignalQcStatus::ControlExempt,
         AssayPreset::Atac => {
             let tss_eval = tss_sites_evaluated > 0;
             let has_nfr_mono = insert_qc.paired_fragments >= 100
@@ -2388,7 +2417,8 @@ mod tests {
             );
         }
 
-        // 8. Non-enrichment assays (`wgs`, `hic`, `microc`) -> Not_Applicable
+        // 8. Non-enrichment assays (`wgs`, `hic`, `microc`) -> Not_Applicable;
+        //    declared background controls (`input`, `igg`) -> Control_Exempt (never FAIL_FLAT_BACKGROUND!)
         for assay in [AssayPreset::Wgs, AssayPreset::Hic, AssayPreset::MicroC] {
             let m = compute_signal_qc(
                 &didx,
@@ -2400,7 +2430,42 @@ mod tests {
                 &healthy_complexity(10_000),
             );
             assert_eq!(m.status, SignalQcStatus::NotApplicable);
+            assert!(!m.status.is_fail());
             assert!(m.chip_nsc.is_none() && m.chip_rsc.is_none());
+        }
+        {
+            let mut flat_ctrl = uniform_bg_frags(8_000, 8_000, 160, 75, 0x8008);
+            sort_frags(&mut flat_ctrl);
+            for assay in [AssayPreset::Input, AssayPreset::Igg] {
+                let m_flat = compute_signal_qc(
+                    &didx,
+                    &flat_ctrl,
+                    assay,
+                    1.0,
+                    40,
+                    &InsertSizeQc::default(),
+                    &healthy_complexity(flat_ctrl.len()),
+                );
+                assert_eq!(
+                    m_flat.status,
+                    SignalQcStatus::ControlExempt,
+                    "{assay:?} flat control must emit Control_Exempt, got {m_flat:?}"
+                );
+                assert!(!m_flat.status.is_fail());
+                assert!(m_flat.chip_nsc.is_none() && m_flat.chip_rsc.is_none());
+
+                let m_empty = compute_signal_qc(
+                    &didx,
+                    &[],
+                    assay,
+                    1.0,
+                    40,
+                    &InsertSizeQc::default(),
+                    &healthy_complexity(0),
+                );
+                assert_eq!(m_empty.status, SignalQcStatus::ControlExempt);
+                assert!(!m_empty.status.is_fail());
+            }
         }
 
         // 9. Schema check: `.qc.tsv` keeps all 37 existing columns intact + 3 trailing columns

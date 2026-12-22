@@ -16,11 +16,12 @@ Drongo processes ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, Micro-C, HiChIP, an
 
 ## Overview
 
-Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.3.11** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **11–25× less dirty RAM** than `chromap`:
+Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.4.1** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **11–25× less dirty RAM** than `chromap`:
 
 - **Analysis-ready outputs:** coordinate-sorted BGZF `.fragments.bed.gz`, 4DN `.pairs.gz`, and optional CPM- or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks.
+- **Peak-caller-free `Signal_QC_Status`:** automatic assay-aware enrichment and background QC (`Top500_SNR`, CNV-/amplicon-detrended `Detrended_JSD`, ChIP-only `ChIP_NSC`/`ChIP_RSC`, and `Top500_Promoter_Frac` open-chromatin leakage check) with declared `--assay input`/`igg` controls marked `Control_Exempt`, optional `--fail-on-bad-qc` CI gating (exit code `2` after writing all outputs), and paired Target-vs-IgG/Input equivalence in `drongo compare`.
 - **Zero-setup forensic QC (on by default + standalone `drongo qc`):** built-in DepMap/CCLE cell-line authentication (8,000 GRCh38 SNPs × 1,069 cell lines (1,042 DepMap + 27 workhorse/sarcoma lines)), 35-taxon microbial/viral/cross-species panel, and 17 PerturbAtlas vector cassettes—no external database required (`--no-qc` to disable; `-d <.gann>` for the full gnomAD/spike-in panel). Run **`drongo qc`** for alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~1.0 s`, `~28 MB` RSS on 2M PE ATAC-seq).
-- **Genomic & 3D profiling:** ENCODE/4DN chromatin and Hi-C QC, `P(s)` contact decay, translocations and `ecDNA` trans-hubs, DNA sex dosage, 18 forensic STRs, off-peak CNVs/HomDels/ecDNA, accessible-region variants, and whole-genome WASP ASCA/ASB.
+- **Genomic & 3D profiling:** ENCODE/4DN chromatin and Hi-C QC, `P(s)` contact decay, translocations and `ecDNA` trans-hubs, DNA sex dosage, 18 forensic STRs, 9-state allele-specific off-peak CNVs/HomDels/ecDNA, accessible-region variants, and whole-genome WASP ASCA/ASB.
 
 ### Scope Boundary
 Drongo does not replace dedicated peak callers (`lanceotron-rs`, `MACS3`, `SEACR`, `GoPeaks`) or 3D loop/TAD callers (`cooler`, `Juicer`, `mustache`). Instead, it emits ready-to-use `.fragments.bed.gz`, `.bw`, and `.pairs.gz` files, runs a lightweight (`< 0.3 s`) internal enriched-window pass for FRiP and off-peak masking, and accepts `--peaks <bed>` to scope FRiP, variants, and ASCA to your external peak set.
@@ -55,7 +56,9 @@ Drongo runs the full zero-BAM profiling stack (`-d` companion DB: fragments/pair
 
 1. **Whole-Genome Index & Chromatin Mapper (`index`, `inspect-index`, `profile`)**
    - Memory-mapped `.didx v1` index (`~4.5 GB` for GRCh38) storing minimizers, 2-bit genome, GTF TSSs, blacklist, 25 kb / 100 kb CNV+mappability bins, 18 STR anchors, regulatory hotspots, and optional co-indexed spike-in genomes.
-   - Assay presets (`atac`, `cutrun`, `cuttag`, `chip`, `wgs`, `hic`, `microc`, `hichip`) with automatic Wave-0 adapter/poly-G/dovetail trimming, anchored mate alignment, banded Gotoh DP, and `+4/−5` Tn5 shift applied only on export.
+   - Assay presets (`atac`, `cutrun`, `cuttag`, `chip`, `input`, `igg`, `wgs`, `hic`, `microc`, `hichip`) with automatic Wave-0 adapter/poly-G/dovetail trimming, anchored mate alignment, banded Gotoh DP, and `+4/−5` Tn5 shift applied only on export.
+   - Peak-caller-free `Signal_QC_Status` (`PASS`, `WARN_LOW_ENRICHMENT`, `WARN_SUSPECT_ATAC_LEAKAGE`, `FAIL_FLAT_BACKGROUND`, `Control_Exempt`, `Not_Applicable`) computed in `< 50 ms` with four calibration guardrails: blacklist/alpha-satellite/multi-start filtering (`Top500_SNR`), 125 kb sliding-median CNV-/amplicon-detrended `Detrended_JSD`, ChIP-only `ChIP_NSC`/`ChIP_RSC`, and `Top500_Promoter_Frac` open-chromatin leakage checks. Reproducible ENCODE calibration panel in [`scripts/calibrate_signal_qc_encode.sh`](scripts/calibrate_signal_qc_encode.sh) (`MAX_READS=3000000` fast mode by default; `MAX_READS=0` for full depth).
+   - Default warn-only exit (`0`); opt in to `--fail-on-bad-qc` to exit with code `2` on `FAIL_*` verdicts after writing all output files (never exits `2` on `PASS`, `WARN_*`, `Control_Exempt`, or `Not_Applicable`).
 
 2. **3D Chromatin Conformation (`--assay hic | microc | hichip`)**
    - Chimeric ligation-junction aligner with walk policies (`5unique`, `5any`, `all`, `mask`), bounded-RAM external merge sort (`--max-hic-mem-mb 2048`), and `±wobble` 2D deduplication (`--hic-dedup-wobble 3`).
@@ -70,12 +73,12 @@ Drongo runs the full zero-BAM profiling stack (`-d` companion DB: fragments/pair
 4. **Sex Dosage, 18-Locus STRs & DNA CNVs (`str-merge`)**
    - Autosomal-normalized `chrX`/`chrY` MSY DNA sex dosage accurate even at `< 200k` reads.
    - Direct spanning-read and PE-stitched genotyping across `AMEL` + 17 ATCC/CODIS STRs with microvariant support (`TH01 9.3`) and multi-library pooling (`drongo str-merge`).
-   - 7-state Beta-Binomial Viterbi HMM for off-peak arm/segment CNVs and cnLOH, plus 25 kb focal `Putative_ecDNA` and `Focal_HomDel` detection.
+   - 9-state allele-specific Beta-Binomial Viterbi HMM for off-peak arm/segment CNVs, WGD, and cnLOH with per-grid-point `(purity, ploidy)` state re-optimization, `mean(CN) == ploidy` consistency, empirical `baf_rho` estimation, Diploid-Null LRT gating, sparse-BAF ATAC/ChIP fallback (0 false WGD/cnLOH), and 25 kb focal `Putative_ecDNA` / `Focal_HomDel` calling.
 
 5. **Accessible-Region Variants, WASP ASCA/ASB & Paired Comparison (`compare`)**
    - Pass-1 SNV and left-normalized indel calling scoped to peaks or enriched windows plus curated regulatory hotspots (`TERT`, `PLEKHS1`, `WDR74`, `SDHD`, `DPH3`, `LMO1`, `TAL1`), with Beta-Binomial Phred `QUAL` and DNA artifact filters.
    - Selective whole-genome WASP allele-flip verification and calibrated Beta-Binomial ASCA/ASB testing.
-   - `drongo compare` runs paired Case-vs-Control checks: donor kinship, differential variants (`Acquired` / `Clonal_Expansion` / `Lost_or_Depleted`), arm CNV/LOH shifts, differential ASCA, and spike-in or CPM signal shifts.
+   - `drongo compare` runs paired Case-vs-Control checks: donor kinship, split-half Target-vs-IgG/Input background equivalence (`Top500_Log2FC_vs_IgG`, `Bin1kb_Corr_vs_IgG`, `IgG_Comparison_Status`), differential variants (`Acquired` / `Clonal_Expansion` / `Lost_or_Depleted`), arm CNV/LOH shifts, differential ASCA, and spike-in or CPM signal shifts.
 
 ---
 
@@ -164,7 +167,14 @@ drongo cohort-qc \
   --min-shared-sites 15 \
   -o results/cohort
 
-# 8. Pool STRs across shallow libraries or compare Case vs. Control
+# 8. Profile declared Input/IgG controls (`Signal_QC_Status = Control_Exempt`) and run paired Target-vs-IgG equivalence
+drongo profile -t 16 -x grch38.didx --assay igg -1 igg_R1.fastq.gz -2 igg_R2.fastq.gz -o results/CUTRUN_IgG
+drongo compare --case results/CUTRUN_H3K4me3 --control results/CUTRUN_IgG -o results/H3K4me3_vs_IgG
+
+# 9. Optional CI gate: write all outputs first, then exit 2 if Signal_QC_Status is FAIL_*
+drongo profile -t 16 -x grch38.didx --assay chip --fail-on-bad-qc -1 chip_R1.fastq.gz -2 chip_R2.fastq.gz -o results/CHIP_TARGET
+
+# 10. Pool STRs across shallow libraries or compare Case vs. Control with peaks
 drongo str-merge -x grch38.didx --inputs results/IgG.str.tsv results/ATAC.str.tsv -o results/pooled.str.tsv
 drongo compare --case results/RESISTANT --control results/PARENTAL --peaks consensus_peaks.bed -o results/RES_vs_PAR
 ```
@@ -185,18 +195,18 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progres
 | `<prefix>.fragments.bed.gz` | Coordinate-sorted BGZF nuclear fragments (`+4/−5` shifted for ATAC/CUT&Tag) |
 | `<prefix>.pairs.gz` | Coordinate-sorted, `±wobble`-deduped 4DN BGZF contact pairs (`--assay hic\|microc\|hichip`) |
 | `<prefix>.bedGraph.gz` / `.bw` | Raw, CPM-, or spike-in-normalized coverage tracks (SEACR / LanceOtron / IGV ready) |
-| `<prefix>.qc.tsv` | Deterministic 2-line horizontal QC summary (10 shared suite columns + chromatin/Hi-C metrics) |
-| `<prefix>.chromatin_qc.tsv` | Insert-size periodicity, TSS enrichment, `chrM %`, NRF/PBC1/PBC2, FRiP, and spike-in scale |
+| `<prefix>.qc.tsv` | Deterministic 40-column 2-line horizontal QC summary (10 shared suite columns + 27 chromatin/Hi-C metrics + `Top500_SNR`, `Detrended_JSD`, `Signal_QC_Status`) |
+| `<prefix>.chromatin_qc.tsv` | Insert-size periodicity, TSS enrichment, `chrM %`, NRF/PBC1/PBC2, FRiP, spike-in scale, and peak-caller-free `Signal_QC_Status` (`Top500_SNR`, `Detrended_JSD`, `ChIP_NSC`, `ChIP_RSC`, `Top500_Promoter_Frac`) |
 | `<prefix>.hic_qc.tsv` & `.ps_curve.tsv` | 4DN pair types, `cis`/`trans`/`cis ≥ 20 kb`, and `P(s)` contact decay |
 | `<prefix>.trans_hubs.tsv` | `2×2 Mb` inter-chromosomal translocation candidates and `ecDNA_TransHub` calls |
 | `<prefix>.microbial.tsv` | Spike-ins, *Mycoplasma*, oncogenic/lab viruses, cross-species, and 17 PerturbAtlas cassettes |
 | `<prefix>.fingerprint.tsv` & `.fp_sites.tsv.gz` | DepMap/CCLE ID, 2-line mixture, `Contam_Alpha`, and SAMv1 BGZF kinship sites |
 | `<prefix>.str.tsv` | 18-locus forensic STR calls (`AMEL` + 17 CODIS/ATCC STRs) with repeat histograms |
-| `<prefix>.cnv.{arms,segments,amplicons}.tsv` | 7-state HMM off-peak CNVs, cnLOH, focal `25 kb` HomDels, and `Putative_ecDNA` |
+| `<prefix>.cnv.{arms,segments,amplicons}.tsv` | 9-state allele-specific HMM off-peak CNVs, WGD/cnLOH (empirical `baf_rho` + Diploid-Null LRT), focal `25 kb` HomDels, and `Putative_ecDNA` |
 | `<prefix>.variants.{tsv,vcf}.gz` | Accessible-region & hotspot SNVs/left-normalized indels (BGZF VCFv4.2) |
 | `<prefix>.asca.snps.tsv.gz` | Native whole-genome WASP-verified Beta-Binomial ASCA/ASB calls |
 | `<out>.cohort_{qc,kinship,swaps}.tsv` | Cross-assay cohort QC table, pairwise donor kinship matrix, and swap alerts |
-| `<out>.compare_{summary,variants,cnv,asca}.tsv` & `.compare_signal.tsv.gz` | Paired Case-vs-Control comparison outputs |
+| `<out>.compare_{summary,variants,cnv,asca}.tsv` & `.compare_signal.tsv.gz` | Paired Case-vs-Control comparison outputs (incl. `Top500_Log2FC_vs_IgG`, `Bin1kb_Corr_vs_IgG`, `IgG_Comparison_Status`) |
 
 ---
 

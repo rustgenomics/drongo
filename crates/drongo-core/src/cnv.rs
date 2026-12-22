@@ -1394,7 +1394,10 @@ pub fn call_dna_cnv(
 ) -> CnvReport {
     let chroms = didx.chroms();
     let n_chroms = chroms.len();
-    let offpeak_mode = !matches!(assay, AssayPreset::Wgs | AssayPreset::Hic | AssayPreset::MicroC);
+    let offpeak_mode = !matches!(
+        assay,
+        AssayPreset::Wgs | AssayPreset::Input | AssayPreset::Igg | AssayPreset::Hic | AssayPreset::MicroC
+    );
 
     // Build padded sorted enriched windows per chromosome for O(log W) off-peak filtering
     let mut pad_wins: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_chroms];
