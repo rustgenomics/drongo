@@ -13,9 +13,9 @@
 use crate::ann::{bind_ann_to_didx, MmapAnn};
 use crate::asca::{call_asca, write_asca_tsv_gz, AscaConfig};
 use crate::chromatin_qc::{
-    compute_tss_enrichment, count_blacklist_fragments, count_fragments_in_windows,
-    find_internal_enriched_windows, load_peaks_bed, write_unified_qc_tsv, ChromatinQcReport,
-    EnrichedWindow, InsertSizeQc,
+    compute_signal_qc, compute_tss_enrichment, count_blacklist_fragments,
+    count_fragments_in_windows, find_internal_enriched_windows, load_peaks_bed,
+    write_unified_qc_tsv, ChromatinQcReport, EnrichedWindow, InsertSizeQc,
 };
 use crate::cnv::{
     call_dna_cnv, call_dna_cnv_from_bins, is_haploid_chrx_sex, write_cnv_reports, CnvConfig,
@@ -1447,6 +1447,16 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         pbc1: nrf,
         pbc2: 0.0,
     };
+    let insert_qc = InsertSizeQc::default();
+    let signal_qc = compute_signal_qc(
+        didx,
+        &anchor_frags,
+        cfg.assay,
+        tss_enrichment,
+        tss_sites_evaluated,
+        &insert_qc,
+        &complexity,
+    );
     let qc = ChromatinQcReport {
         sample_name: cfg.sample_name.clone(),
         assay: cfg.assay,
@@ -1472,7 +1482,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
             0.0
         },
         complexity,
-        insert_qc: InsertSizeQc::default(),
+        insert_qc,
         tss_enrichment,
         tss_sites_evaluated,
         internal_windows_count: internal_windows.len(),
@@ -1489,6 +1499,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         spikein_species,
         spikein_unique_reads,
         spikein_scale_factor,
+        signal_qc,
         elapsed_secs,
     };
     let lqc_path = PathBuf::from(format!("{}.qc.tsv", cfg.out_prefix.display()));

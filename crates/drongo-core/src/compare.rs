@@ -69,6 +69,12 @@ pub struct CompareSummary {
     pub signal_regions_tested: usize,
     pub signal_regions_gained: usize,
     pub signal_regions_lost: usize,
+    /// Median normalized log2FC of the target's top-500 1 kb bins over control (IgG / Input).
+    pub top500_log2fc_vs_igg: f64,
+    /// Genome-wide Pearson correlation `r(Target, Control)` across covered 1 kb bins.
+    pub bin1kb_corr_vs_igg: f64,
+    /// Target-vs-IgG/Input equivalence QC status (`PASS`, `FAIL_IGG_EQUIVALENT`, or `NA`).
+    pub igg_qc_status: String,
 }
 
 fn path_with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
@@ -308,25 +314,51 @@ fn load_peak_intervals_bed(path: &Path) -> Result<FxHashMap<String, Vec<(u32, u3
     Ok(map)
 }
 
-/// Single-pass scan over `<prefix>.fragments.bed.gz` computing BOTH:
-/// 1. Peak-interval or 5 kb tile fragment counts for normalized signal shift, and
-/// 2. Exact fragment depth at queried 0-based variant positions (to distinguish true
-///    `Acquired` / `Lost_or_Depleted` mutations with `ALT=0` in an accessible locus from
-///    `Control_Inaccessible` sites with `DP < min_control_dp`).
+/// Single-pass scan over `<prefix>.fragments.bed.gz` computing:
+/// 1. Peak-interval or 5 kb tile fragment counts for normalized signal shift,
+/// 2. Exact fragment depth at queried 0-based variant positions, and
+/// 3. Canonicalized 1 kb split-half `(odd, even)` counts + 10 kb bin counts & contig spans for
+///    winner's-curse-free, collider-bias-free target-vs-IgG/Input equivalence QC.
 type RegionCountMap = FxHashMap<(String, u32, u32), u64>;
 type SiteDepthMap = FxHashMap<(String, u32), u32>;
+type Bin1kbSplitMap = FxHashMap<(String, u32), (u32, u32)>;
+type Bin10kbCountMap = FxHashMap<(String, u32), u32>;
+
+struct FragScanSummary {
+    region_counts: RegionCountMap,
+    var_dps: SiteDepthMap,
+    bins_1kb_split: Bin1kbSplitMap,
+    bins_10kb: Bin10kbCountMap,
+    max_bin_10kb_by_chrom: FxHashMap<String, u32>,
+    odd_frags: u64,
+    even_frags: u64,
+}
 
 fn scan_fragments_bed_gz(
     frag_path: &Path,
     peaks: Option<&FxHashMap<String, Vec<(u32, u32)>>>,
     var_queries: &FxHashMap<String, Vec<u32>>,
-) -> (RegionCountMap, SiteDepthMap) {
-    let mut counts: FxHashMap<(String, u32, u32), u64> = FxHashMap::default();
-    let mut var_dps: FxHashMap<(String, u32), u32> = FxHashMap::default();
+) -> FragScanSummary {
+    let mut counts: RegionCountMap = FxHashMap::default();
+    let mut var_dps: SiteDepthMap = FxHashMap::default();
+    let mut bins_1kb_split: Bin1kbSplitMap = FxHashMap::default();
+    let mut bins_10kb: Bin10kbCountMap = FxHashMap::default();
+    let mut max_bin_10kb_by_chrom: FxHashMap<String, u32> = FxHashMap::default();
+    let mut odd_frags = 0u64;
+    let mut even_frags = 0u64;
     let Ok(f) = File::open(frag_path) else {
-        return (counts, var_dps);
+        return FragScanSummary {
+            region_counts: counts,
+            var_dps,
+            bins_1kb_split,
+            bins_10kb,
+            max_bin_10kb_by_chrom,
+            odd_frags,
+            even_frags,
+        };
     };
     let br = BufReader::new(MultiGzDecoder::new(f));
+    let mut frag_idx = 0u64;
     for line in br.lines().map_while(std::result::Result::ok) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -339,6 +371,22 @@ fn scan_fragments_bed_gz(
             continue;
         };
         let mid = start.saturating_add(end.saturating_sub(start) / 2);
+        let canon = drongo_index::seq::canonical_chrom_loris(c);
+        let entry1k = bins_1kb_split.entry((canon.clone(), mid / 1000)).or_insert((0, 0));
+        if (frag_idx & 1) == 0 {
+            entry1k.0 = entry1k.0.saturating_add(1);
+            odd_frags += 1;
+        } else {
+            entry1k.1 = entry1k.1.saturating_add(1);
+            even_frags += 1;
+        }
+        frag_idx += 1;
+        let b10 = mid / 10_000;
+        *bins_10kb.entry((canon.clone(), b10)).or_insert(0) += 1;
+        let m_entry = max_bin_10kb_by_chrom.entry(canon).or_insert(0);
+        if b10 > *m_entry {
+            *m_entry = b10;
+        }
         if let Some(p_map) = peaks {
             let canon = drongo_index::seq::canonical_chrom_loris(c);
             if let Some(wins) = p_map.get(&canon) {
@@ -383,7 +431,152 @@ fn scan_fragments_bed_gz(
             }
         }
     }
-    (counts, var_dps)
+    FragScanSummary {
+        region_counts: counts,
+        var_dps,
+        bins_1kb_split,
+        bins_10kb,
+        max_bin_10kb_by_chrom,
+        odd_frags,
+        even_frags,
+    }
+}
+
+/// Evaluate Target-vs-Control (IgG / Input) chromatin enrichment & equivalence on canonicalized
+/// chromosome coordinates:
+/// - **Split-half cross-validation (`Top500_Log2FC_vs_IgG`):** Ranks top-500 1 kb bins on the
+///   case's deterministic odd-index half (`odd_cnt`) and computes depth-normalized `Log2FC` on the
+///   independent even-index half (`even_cnt`) vs. control, completely eliminating Poisson
+///   winner's-curse selection bias across arbitrary `1x/1x`, `10x/1x`, and `1x/10x` depth ratios.
+/// - **Collider-bias-free correlation (`Bin1kb_Corr_vs_IgG`):** Computes Pearson `r` across all
+///   10 kb bins spanning observed canonical chromosomes including `(0, 0)` empty bins so
+///   independent flat libraries give `r ~ 0.0` (eliminating Berkson collider negative bias).
+fn evaluate_igg_equivalence(case_scan: &FragScanSummary, ctrl_scan: &FragScanSummary) -> (f64, f64, String) {
+    let case_total = case_scan.odd_frags + case_scan.even_frags;
+    let ctrl_total = ctrl_scan.odd_frags + ctrl_scan.even_frags;
+    if case_total == 0 || ctrl_total == 0 || case_scan.bins_1kb_split.is_empty() {
+        return (f64::NAN, f64::NAN, "NA".to_owned());
+    }
+    let use_split_half = case_scan.even_frags > 0 && case_scan.odd_frags > 0;
+    let case_eval_total = if use_split_half {
+        case_scan.even_frags
+    } else {
+        case_total
+    };
+    let case_scale = 1e6 / (case_eval_total as f64);
+    let ctrl_scale = 1e6 / (ctrl_total as f64);
+    // Symmetric pseudocount scaled to the coarser library prevents 0-count division inflation under
+    // 10x depth asymmetry while preserving full Log2FC on genuine peaks.
+    let pseudo = case_scale.max(ctrl_scale).max(1e-3);
+
+    // Deterministic top-500 1 kb bins ranked strictly on odd-half counts `(odd desc, key asc)`
+    let mut ranked: Vec<(&(String, u32), u32, u32)> = case_scan
+        .bins_1kb_split
+        .iter()
+        .filter(|&(_, &(odd_c, even_c))| if use_split_half { odd_c > 0 } else { odd_c + even_c > 0 })
+        .map(|(k, &(odd_c, even_c))| (k, odd_c, even_c))
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let k_top = ranked.len().min(500);
+    let mut lfcs: Vec<f64> = Vec::with_capacity(k_top);
+    let mut eval_case_sum = 0.0f64;
+    let mut eval_ctrl_sum = 0.0f64;
+    for &(key, odd_c, even_c) in &ranked[..k_top] {
+        let c_eval = if use_split_half { even_c } else { odd_c + even_c };
+        let n_cnt = ctrl_scan
+            .bins_1kb_split
+            .get(key)
+            .map(|&(o, e)| o.saturating_add(e))
+            .unwrap_or(0);
+        let cn = c_eval as f64 * case_scale;
+        let nn = n_cnt as f64 * ctrl_scale;
+        eval_case_sum += cn;
+        eval_ctrl_sum += nn;
+        lfcs.push(((cn + pseudo) / (nn + pseudo)).log2());
+    }
+    lfcs.sort_unstable_by(|a, b| a.total_cmp(b));
+    let med_lfc = if lfcs.is_empty() {
+        0.0
+    } else if lfcs.len() % 2 == 1 {
+        lfcs[lfcs.len() / 2]
+    } else {
+        0.5 * (lfcs[lfcs.len() / 2 - 1] + lfcs[lfcs.len() / 2])
+    };
+    // Pooled aggregate split-half Log2FC over the top-500 bins stays strictly ~0.0 even when
+    // ultra-sparse controls have median bin count 0, while remaining identical to med_lfc on peaks.
+    let agg_lfc = if k_top > 0 {
+        let mean_cn = eval_case_sum / (k_top as f64);
+        let mean_nn = eval_ctrl_sum / (k_top as f64);
+        ((mean_cn + pseudo) / (mean_nn + pseudo)).log2()
+    } else {
+        0.0
+    };
+    // Use the conservative minimum of median and pooled split-half Log2FC when signals are weak
+    // so sparse-control 0-median artifacts can never inflate flat IgGs, while enriched peaks stay high.
+    let top500_log2fc = if agg_lfc < 0.75 {
+        agg_lfc.min(med_lfc)
+    } else {
+        med_lfc
+    };
+
+    // Collider-bias-free Pearson correlation across ALL 10 kb bins spanning observed canonical
+    // chromosomes (accounting for all `(0, 0)` empty bins in O(|union_keys|) time).
+    let mut chrom_max_10k: FxHashMap<&String, u32> = FxHashMap::default();
+    for (c, &mb) in case_scan
+        .max_bin_10kb_by_chrom
+        .iter()
+        .chain(ctrl_scan.max_bin_10kb_by_chrom.iter())
+    {
+        let e = chrom_max_10k.entry(c).or_insert(0);
+        if mb > *e {
+            *e = mb;
+        }
+    }
+    let total_bins_10k: u64 = chrom_max_10k.values().map(|&mb| mb as u64 + 1).sum();
+    let mut union_keys: Vec<&(String, u32)> = case_scan
+        .bins_10kb
+        .keys()
+        .chain(ctrl_scan.bins_10kb.keys())
+        .collect();
+    union_keys.sort_unstable();
+    union_keys.dedup();
+    let n_total = total_bins_10k.max(union_keys.len() as u64) as f64;
+    let bin1kb_corr = if n_total >= 2.0 && !union_keys.is_empty() {
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        let mut sxx = 0.0f64;
+        let mut syy = 0.0f64;
+        let mut sxy = 0.0f64;
+        for &k in &union_keys {
+            let x = case_scan.bins_10kb.get(k).copied().unwrap_or(0) as f64;
+            let y = ctrl_scan.bins_10kb.get(k).copied().unwrap_or(0) as f64;
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            syy += y * y;
+            sxy += x * y;
+        }
+        let mx = sx / n_total;
+        let my = sy / n_total;
+        let vx = (sxx / n_total - mx * mx).max(0.0);
+        let vy = (syy / n_total - my * my).max(0.0);
+        let denom = (vx * vy).sqrt();
+        if denom > 1e-12 {
+            ((sxy / n_total - mx * my) / denom).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let status = if top500_log2fc < 1.0 || (bin1kb_corr >= 0.85 && top500_log2fc < 1.5) {
+        "FAIL_IGG_EQUIVALENT"
+    } else {
+        "PASS"
+    }
+    .to_owned();
+    (top500_log2fc, bin1kb_corr, status)
 }
 
 /// Execute paired Case-vs-Control chromatin comparison (`drongo compare`).
@@ -534,16 +727,22 @@ pub fn run_compare(cfg: &CompareConfig) -> Result<CompareSummary> {
         Some(p) => Some(load_peak_intervals_bed(p)?),
         None => None,
     };
-    let (case_frags, case_missing_dp) = scan_fragments_bed_gz(
+    let case_scan = scan_fragments_bed_gz(
         &path_with_suffix(&cfg.case_prefix, ".fragments.bed.gz"),
         peaks_map.as_ref(),
         &missing_in_case,
     );
-    let (ctrl_frags, ctrl_missing_dp) = scan_fragments_bed_gz(
+    let ctrl_scan = scan_fragments_bed_gz(
         &path_with_suffix(&cfg.control_prefix, ".fragments.bed.gz"),
         peaks_map.as_ref(),
         &missing_in_ctrl,
     );
+    let (top500_log2fc_vs_igg, bin1kb_corr_vs_igg, igg_qc_status) =
+        evaluate_igg_equivalence(&case_scan, &ctrl_scan);
+    let case_frags = case_scan.region_counts;
+    let case_missing_dp = case_scan.var_dps;
+    let ctrl_frags = ctrl_scan.region_counts;
+    let ctrl_missing_dp = ctrl_scan.var_dps;
 
     struct PairedVarOut {
         chrom: String,
@@ -889,6 +1088,17 @@ pub fn run_compare(cfg: &CompareConfig) -> Result<CompareSummary> {
     writeln!(sm, "Signal_Regions_Tested\t{sig_tested}")?;
     writeln!(sm, "Signal_Regions_Gained\t{n_gained}")?;
     writeln!(sm, "Signal_Regions_Lost\t{n_lost_sig}")?;
+    if top500_log2fc_vs_igg.is_finite() {
+        writeln!(sm, "Top500_Log2FC_vs_IgG\t{top500_log2fc_vs_igg:+.4}")?;
+    } else {
+        writeln!(sm, "Top500_Log2FC_vs_IgG\tNA")?;
+    }
+    if bin1kb_corr_vs_igg.is_finite() {
+        writeln!(sm, "Bin1kb_Corr_vs_IgG\t{bin1kb_corr_vs_igg:.4}")?;
+    } else {
+        writeln!(sm, "Bin1kb_Corr_vs_IgG\tNA")?;
+    }
+    writeln!(sm, "IgG_Comparison_Status\t{igg_qc_status}")?;
     sm.flush()?;
 
     Ok(CompareSummary {
@@ -908,6 +1118,9 @@ pub fn run_compare(cfg: &CompareConfig) -> Result<CompareSummary> {
         signal_regions_tested: sig_tested,
         signal_regions_gained: n_gained,
         signal_regions_lost: n_lost_sig,
+        top500_log2fc_vs_igg,
+        bin1kb_corr_vs_igg,
+        igg_qc_status,
     })
 }
 
@@ -972,5 +1185,191 @@ mod tests {
         assert_eq!(summary.signal_regions_tested, 1);
         assert_eq!(summary.signal_regions_gained, 0, "CPM_Scale_Factor must cancel 4x depth shift");
         assert_eq!(summary.signal_regions_lost, 0);
+        // Identical normalized signal vs control -> Top500_Log2FC_vs_IgG ~ 0.0 -> FAIL_IGG_EQUIVALENT!
+        assert!(summary.top500_log2fc_vs_igg.abs() < 0.25);
+        assert_eq!(summary.igg_qc_status, "FAIL_IGG_EQUIVALENT");
+    }
+
+    #[test]
+    fn test_compare_igg_equivalence_fail_vs_enriched_target_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_qc = |pref: &Path| {
+            std::fs::write(
+                path_with_suffix(pref, ".chromatin_qc.tsv"),
+                "Metric\tValue\nSpikeIn_Species\tNone\nCPM_Scale_Factor\t1.000000\n",
+            )
+            .unwrap();
+        };
+
+        // Control (IgG): uniform background across 100 x 1 kb bins (10 frags/bin = 1000 frags)
+        let igg_pref = dir.path().join("igg");
+        write_qc(&igg_pref);
+        {
+            let f = File::create(path_with_suffix(&igg_pref, ".fragments.bed.gz")).unwrap();
+            let mut gz = GzEncoder::new(f, Compression::fast());
+            for b in 0..100u32 {
+                for k in 0..10u32 {
+                    let s = b * 1000 + k * 50;
+                    writeln!(gz, "chr1\t{s}\t{}\t.\t60\t+", s + 120).unwrap();
+                }
+            }
+            gz.finish().unwrap();
+        }
+
+        // Dead antibody mirroring IgG (same distribution across the 100 bins) -> FAIL_IGG_EQUIVALENT
+        let dead_pref = dir.path().join("dead_ab");
+        write_qc(&dead_pref);
+        {
+            let f = File::create(path_with_suffix(&dead_pref, ".fragments.bed.gz")).unwrap();
+            let mut gz = GzEncoder::new(f, Compression::fast());
+            for b in 0..100u32 {
+                let n = if b % 5 == 0 { 12u32 } else { 10u32 };
+                for k in 0..n {
+                    let s = b * 1000 + k * 40;
+                    writeln!(gz, "chr1\t{s}\t{}\t.\t60\t+", s + 120).unwrap();
+                }
+            }
+            gz.finish().unwrap();
+        }
+
+        let dead_sum = run_compare(&CompareConfig {
+            case_prefix: dead_pref,
+            control_prefix: igg_pref.clone(),
+            out_prefix: dir.path().join("cmp_dead"),
+            peaks_bed: None,
+            kinship_min_dp: 5,
+            min_control_dp: 10,
+            min_delta_vaf: 0.15,
+            fdr_cut: 0.05,
+        })
+        .unwrap();
+        assert_eq!(
+            dead_sum.igg_qc_status, "FAIL_IGG_EQUIVALENT",
+            "dead antibody mirroring IgG must fail: {dead_sum:?}"
+        );
+        assert!(dead_sum.top500_log2fc_vs_igg < 1.0);
+
+        // Enriched target (10x peaks at 20 distinct 1 kb bins over IgG background) -> PASS
+        let good_pref = dir.path().join("good_tf");
+        write_qc(&good_pref);
+        {
+            let f = File::create(path_with_suffix(&good_pref, ".fragments.bed.gz")).unwrap();
+            let mut gz = GzEncoder::new(f, Compression::fast());
+            for b in 0..20u32 {
+                let bin_id = b * 5;
+                for k in 0..50u32 {
+                    let s = bin_id * 1000 + k * 12;
+                    writeln!(gz, "chr1\t{s}\t{}\t.\t60\t+", s + 120).unwrap();
+                }
+            }
+            gz.finish().unwrap();
+        }
+        let good_sum = run_compare(&CompareConfig {
+            case_prefix: good_pref,
+            control_prefix: igg_pref,
+            out_prefix: dir.path().join("cmp_good"),
+            peaks_bed: None,
+            kinship_min_dp: 5,
+            min_control_dp: 10,
+            min_delta_vaf: 0.15,
+            fdr_cut: 0.05,
+        })
+        .unwrap();
+        assert_eq!(
+            good_sum.igg_qc_status, "PASS",
+            "enriched target vs IgG must PASS: {good_sum:?}"
+        );
+        assert!(good_sum.top500_log2fc_vs_igg >= 2.0);
+    }
+
+    #[test]
+    fn test_compare_p0_2_no_winners_curse_no_collider_bias_and_chrom_canonicalization() {
+        use drongo_index::seq::mix64;
+        let dir = tempfile::tempdir().unwrap();
+        let write_qc = |pref: &Path| {
+            std::fs::write(
+                path_with_suffix(pref, ".chromatin_qc.tsv"),
+                "Metric\tValue\nSpikeIn_Species\tNone\nCPM_Scale_Factor\t1.000000\n",
+            )
+            .unwrap();
+        };
+        let write_poisson_frags = |pref: &Path, chrom: &str, n: usize, seed: u64| {
+            let f = File::create(path_with_suffix(pref, ".fragments.bed.gz")).unwrap();
+            let mut gz = GzEncoder::new(f, Compression::fast());
+            let mut st = seed;
+            for _ in 0..n {
+                st = mix64(st.wrapping_add(0x9E37_79B9_7F4A_7C15));
+                let pos = st as u32 % 5_000_000;
+                writeln!(gz, "{chrom}\t{pos}\t{}\t.\t60\t+", pos + 150).unwrap();
+            }
+            gz.finish().unwrap();
+        };
+
+        // Independent flat Poisson IgG vs IgG across 1x/1x, 10x/1x, and 1x/10x depth ratios:
+        // - Zero winner's curse (Top500_Log2FC_vs_IgG ~ 0.0, strictly < 0.6 -> FAIL_IGG_EQUIVALENT)
+        // - Zero Berkson collider bias (Bin1kb_Corr_vs_IgG ~ 0.0, strictly > -0.15)
+        for (label, n_case, n_ctrl, c_chr, n_chr, s1, s2) in [
+            ("1x_vs_1x", 5_000usize, 5_000usize, "chr1", "chr1", 0xA01u64, 0xB01u64),
+            ("10x_vs_1x", 50_000, 5_000, "chr1", "chr1", 0xA02, 0xB02),
+            ("1x_vs_10x", 5_000, 50_000, "chr1", "chr1", 0xA03, 0xB03),
+            ("chr1_vs_1", 10_000, 10_000, "chr1", "1", 0xA04, 0xB04),
+        ] {
+            let c_pref = dir.path().join(format!("c_{label}"));
+            let n_pref = dir.path().join(format!("n_{label}"));
+            write_qc(&c_pref);
+            write_qc(&n_pref);
+            write_poisson_frags(&c_pref, c_chr, n_case, s1);
+            write_poisson_frags(&n_pref, n_chr, n_ctrl, s2);
+            let sum = run_compare(&CompareConfig {
+                case_prefix: c_pref,
+                control_prefix: n_pref,
+                out_prefix: dir.path().join(format!("out_{label}")),
+                peaks_bed: None,
+                kinship_min_dp: 5,
+                min_control_dp: 10,
+                min_delta_vaf: 0.15,
+                fdr_cut: 0.05,
+            })
+            .unwrap();
+            assert_eq!(
+                sum.igg_qc_status, "FAIL_IGG_EQUIVALENT",
+                "DR-PH2-P0-2 {label}: independent flat IgG vs IgG must FAIL_IGG_EQUIVALENT: {sum:?}"
+            );
+            assert!(
+                sum.top500_log2fc_vs_igg < 0.6,
+                "DR-PH2-P0-2 {label}: winner's curse inflated Top500_Log2FC_vs_IgG={:.3}",
+                sum.top500_log2fc_vs_igg
+            );
+            assert!(
+                sum.bin1kb_corr_vs_igg.abs() < 0.20,
+                "DR-PH2-P0-2 {label}: Berkson collider bias in Bin1kb_Corr_vs_IgG={:.3}",
+                sum.bin1kb_corr_vs_igg
+            );
+        }
+
+        // Identical enriched libraries with `chr1` vs `1` naming -> canonicalized match (Corr > 0.9, FAIL_IGG_EQUIVALENT)
+        let c_chr = dir.path().join("canon_chr1");
+        let n_bare = dir.path().join("canon_1");
+        write_qc(&c_chr);
+        write_qc(&n_bare);
+        write_poisson_frags(&c_chr, "chr1", 10_000, 0xDEAD);
+        write_poisson_frags(&n_bare, "1", 10_000, 0xDEAD);
+        let sum_canon = run_compare(&CompareConfig {
+            case_prefix: c_chr,
+            control_prefix: n_bare,
+            out_prefix: dir.path().join("out_canon"),
+            peaks_bed: None,
+            kinship_min_dp: 5,
+            min_control_dp: 10,
+            min_delta_vaf: 0.15,
+            fdr_cut: 0.05,
+        })
+        .unwrap();
+        assert_eq!(sum_canon.igg_qc_status, "FAIL_IGG_EQUIVALENT");
+        assert!(
+            sum_canon.bin1kb_corr_vs_igg > 0.95,
+            "DR-PH2-P0-2 chr1 vs 1 must canonicalize to Corr > 0.95, got {}",
+            sum_canon.bin1kb_corr_vs_igg
+        );
     }
 }

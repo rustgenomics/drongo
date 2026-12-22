@@ -33,7 +33,10 @@ pub use asca::{
     benjamini_hochberg, call_asca, wasp_verify_paired, wasp_verify_single, write_asca_tsv_gz,
     AscaConfig, AscaReport, AscaSnpCall,
 };
-pub use chromatin_qc::{ChromatinQcReport, EnrichedWindow, InsertSizeQc};
+pub use chromatin_qc::{
+    compute_signal_qc, ChromatinQcReport, EnrichedWindow, InsertSizeQc, SignalQcMetrics,
+    SignalQcStatus,
+};
 pub use cnv::{
     builtin_masked_locus_label, call_dna_cnv, call_dna_cnv_from_bins, write_cnv_reports,
     CnvArmCall, CnvConfig, CnvReport, CnvSegmentCall, CnvState, FocalCnvCall,

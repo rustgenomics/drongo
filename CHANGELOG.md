@@ -2,6 +2,17 @@
 
 All notable changes to Drongo are documented in this file.
 
+## v0.4.0
+
+- **Synced to `genomics-rs 0.4.5` (`genomics-core`, `genomics-qc`, `genomics-anno`).**
+- **Upgraded 9-state allele-specific DNA CNV solver (`drongo-core::cnv`):**
+  - Expanded HMM states (`Gain_3_1`, `Gain_3_0`) with block-median winsorized linear-scale centering (`>= 4` autosomes), multi-seed Pass-1 (`0.65` + `0.22`) refinement, and per-grid-point optimal state re-optimization over 13 allele-specific states (`ploidy 1.2–4.4` with dense BAF).
+  - Added `mean(CN) == ploidy` consistency, empirical method-of-moments `baf_rho` estimation (with dimensionless folded-variance triploid immunity and `NaN` sanitization), `n / (n + 10)` SNP-count shrinkage on BAF residuals, C¹ smoothstep WGD transition across `ploidy in [3.0, 3.4]`, autosomal Diploid-Null LRT gate, purity/ploidy-aware `.cnv.arms.tsv` altered-arm gating, and sparse-BAF ATAC/ChIP fallback (0/80 false WGD / false cnLOH on overdispersed diploid ATAC normals).
+- **ENCODE-calibrated peak-caller-free chromatin `Signal_QC_Status` (`drongo-core::chromatin_qc`, `compare`):**
+  - Added `< 30 ms`, bit-deterministic `Top500_SNR`, `Detrended_JSD`, `ChIP_NSC`, `ChIP_RSC`, `Top500_Promoter_Frac`, and assay-aware `Signal_QC_Status` (`PASS`, `WARN_LOW_SIGNAL`, `WARN_LOW_COMPLEXITY`, `WARN_OPEN_CHROMATIN_LEAKAGE`, `FAIL_FLAT_BACKGROUND`, `Not_Applicable`), incorporating all 4 guardrails: post-dedup/`MAPQ >= 20`/blacklist/distinct-start jackpot filter + genome-size Poisson extreme-value calibration, N-gap/desert-masked 125 kb step-preserving sliding-median detrending with global `mean(x) == 1.0` normalization and Poisson-null subtraction (immune to 20× focal amplicons and aneuploid MCF-7/K562 Inputs), ChIP-only R1 strand cross-correlation (supporting `2×150 bp` PE ChIP and `read_len > 340 bp`), and CUT&RUN/CUT&Tag open-chromatin leakage checks.
+  - Extended `.chromatin_qc.tsv` with 6 metric rows and appended 3 trailing columns (`Top500_SNR`, `Detrended_JSD`, `Signal_QC_Status`) to `.qc.tsv` strictly after all 37 existing columns (`40` columns total).
+  - Added canonicalized split-half cross-validated `Top500_Log2FC_vs_IgG`, collider-bias-free `Bin1kb_Corr_vs_IgG`, and `IgG_Comparison_Status` (`PASS` / `FAIL_IGG_EQUIVALENT`) to `drongo compare`, plus `scripts/calibrate_signal_qc_encode.sh` (validated 10/10 on live GRCh38 ENCODE PASS vs Input/NOT_COMPLIANT libraries).
+
 ## v0.3.12
 
 - **Synced to `genomics-rs 0.4.4` (`genomics-core`, `genomics-qc`, `genomics-anno`):** inherits BGZF stored-block fallback, extreme-tail `beta_inverse_cdf` & Temme `regularized_gamma_p/q`, short-read vector QC fix, passthrough validation, and container/stats hardening.

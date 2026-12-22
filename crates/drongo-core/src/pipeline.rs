@@ -6,9 +6,9 @@
 use crate::ann::{bind_ann_to_didx, MmapAnn};
 use crate::asca::{call_asca, write_asca_tsv_gz, AscaConfig, AscaReport};
 use crate::chromatin_qc::{
-    compute_tss_enrichment, count_blacklist_fragments, count_fragments_in_windows,
-    find_internal_enriched_windows, load_peaks_bed, write_chromatin_qc_tsv, write_unified_qc_tsv,
-    ChromatinQcReport, EnrichedWindow, InsertSizeQc,
+    compute_signal_qc, compute_tss_enrichment, count_blacklist_fragments,
+    count_fragments_in_windows, find_internal_enriched_windows, load_peaks_bed,
+    write_chromatin_qc_tsv, write_unified_qc_tsv, ChromatinQcReport, EnrichedWindow, InsertSizeQc,
 };
 use crate::cnv::{call_dna_cnv, is_haploid_chrx_sex, write_cnv_reports, CnvConfig, CnvReport};
 use crate::fingerprint::{
@@ -1463,6 +1463,16 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
         0.0
     };
 
+    let signal_qc = compute_signal_qc(
+        didx,
+        &nuclear_frags,
+        cfg.assay,
+        tss_enrichment,
+        tss_sites_evaluated,
+        &insert_qc,
+        &complexity,
+    );
+
     let qc = ChromatinQcReport {
         sample_name: cfg.sample_name.clone(),
         assay: cfg.assay,
@@ -1490,6 +1500,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
         spikein_species,
         spikein_unique_reads,
         spikein_scale_factor,
+        signal_qc,
         elapsed_secs,
     };
 

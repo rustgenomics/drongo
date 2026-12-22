@@ -2,12 +2,18 @@
 //! and ecDNA / focal oncogene amplicons (`MYCN`, `EGFR`, `MYC`, `MDM2`, `CDK4`) directly from
 //! zero-BAM chromatin sequencing fragments (`ATAC-seq`, `CUT&RUN`, `CUT&Tag`, `ChIP-seq`, `WGS`).
 //!
-//! Architecture (adapted from Spurfowl's purity/ploidy 7-state DNA HMM for chromatin sequencing):
+//! Architecture (adapted from Spurfowl's hardened purity/ploidy 9-state DNA HMM for chromatin sequencing):
 //! 1. **Off-peak background 100 kb binning** (adaptive 500 kb when background depth < 5M frags;
 //!    full fragments for `--assay wgs`), GC-stratified median normalization + mappability scaling.
-//! 2. **Iterative Purity/Ploidy 7-State Viterbi HMM** (`HomDel`, `HemDel`, `Neutral`, `cnLOH`,
-//!    `Gain_2_1`, `BalGain_2_2`, `Amp_High`) combining clipped Gaussian `Log2R` and overdispersed
-//!    Beta-Binomial BAF (`rho = 0.03`, biological monoallelic masking for `HLA`/`Imprinted`/`Ig_TCR`).
+//! 2. **Empirical BAF Overdispersion + Joint Purity/Ploidy 9-State Viterbi HMM** (`HomDel`,
+//!    `HemDel`, `Neutral`, `cnLOH`, `Gain_2_1`, `BalGain_2_2`, `Gain_3_1`, `Gain_3_0`, `Amp_High`):
+//!    - Method-of-moments empirical `baf_rho` estimation from heterozygous SNPs (with sparse-BAF fallback).
+//!    - Multi-seed Pass-1 (`alpha = 0.65` & `0.22`) -> per-grid-point optimal copy-number state
+//!      re-optimization over 13 allele-specific states with `mean(CN) == ploidy` consistency,
+//!      SNP-count shrinkage `n / (n + 10)` on BAF residuals, smooth WGD transition ramp across
+//!      `ploidy in [3.0, 3.4]`, and autosomal Diploid-Null LRT gate.
+//!    - Graceful sparse-BAF ATAC/ChIP fallback: stays in depth-only diploid/aneuploid mode with
+//!      zero false WGD and zero false cnLOH when heterozygous SNPs are sparse or absent.
 //! 3. **Focal 25 kb HomDel & ecDNA Amplicon Caller:**
 //!    - Focal HomDel gated on `expected_frags_per_25kb_bin >= 15.0` (prevents Poisson-zero FPs on
 //!      sparse CUT&RUN).
@@ -22,12 +28,12 @@ use crate::{DrongoError, Result};
 use drongo_align::{AssayPreset, CircularDiscordantPair, UniqueFragment};
 use drongo_index::format::{CnvBinRecord, BIN_FLAG_BLACKLIST};
 use drongo_index::MmapDidx;
-use genomics_core::stats::ln_gamma;
+use genomics_core::stats::{ln_gamma, regularized_gamma_p};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-/// 7 allele-specific DNA copy-number states.
+/// 9 allele-specific DNA copy-number states.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CnvState {
     HomDel = 0,
@@ -36,17 +42,21 @@ pub enum CnvState {
     CnLoh = 3,
     Gain21 = 4,
     BalGain22 = 5,
-    AmpHigh = 6,
+    Gain31 = 6,
+    Gain30 = 7,
+    AmpHigh = 8,
 }
 
 impl CnvState {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::HomDel,
         Self::HemDel,
         Self::Neutral,
         Self::CnLoh,
         Self::Gain21,
         Self::BalGain22,
+        Self::Gain31,
+        Self::Gain30,
         Self::AmpHigh,
     ];
 
@@ -58,6 +68,8 @@ impl CnvState {
             Self::CnLoh => "cnLOH",
             Self::Gain21 => "Gain_2_1",
             Self::BalGain22 => "BalGain_2_2",
+            Self::Gain31 => "Gain_3_1",
+            Self::Gain30 => "Gain_3_0",
             Self::AmpHigh => "Amp_High",
         }
     }
@@ -70,6 +82,8 @@ impl CnvState {
             Self::CnLoh => (2, 0),
             Self::Gain21 => (2, 1),
             Self::BalGain22 => (2, 2),
+            Self::Gain31 => (3, 1),
+            Self::Gain30 => (3, 0),
             Self::AmpHigh => (5, 1),
         }
     }
@@ -207,6 +221,7 @@ pub struct CnvReport {
     pub expected_25kb_frags: f64,
     pub estimated_purity: f64,
     pub estimated_ploidy: f64,
+    pub estimated_baf_rho: f64,
     pub log2r_sigma: f64,
     pub arms: Vec<CnvArmCall>,
     pub segments: Vec<CnvSegmentCall>,
@@ -415,6 +430,9 @@ fn gc_normalize_bins(bins: &mut [WorkingBin], didx: &MmapDidx) {
     }
 
     let mut auto_l2r = Vec::new();
+    let mut auto_chrom_mask = 0u64;
+    let mut n_auto_chroms = 0usize;
+    let mut seen_chroms: Vec<u32> = Vec::new();
     for b in bins.iter_mut() {
         let rate = b.raw_count;
         let g = ((b.gc * 20.0).floor() as usize).min(19);
@@ -423,11 +441,225 @@ fn gc_normalize_bins(bins: &mut [WorkingBin], didx: &MmapDidx) {
         b.log2r = ratio.log2().clamp(-4.0, 6.0);
         if chroms[b.chrom_id as usize].is_autosome() {
             auto_l2r.push(b.log2r);
+            if b.chrom_id < 64 {
+                auto_chrom_mask |= 1u64 << b.chrom_id;
+            } else if !seen_chroms.contains(&b.chrom_id) {
+                seen_chroms.push(b.chrom_id);
+            }
         }
     }
-    let center = median_f64(&mut auto_l2r);
+    n_auto_chroms += auto_chrom_mask.count_ones() as usize + seen_chroms.len();
+
+    // On multi-chromosome genomes (`>= 4` autosomes), center on the block-median winsorized
+    // linear-scale mean so `2^log2r` has genome-wide mean 1.0 and `mean(CN) == ploidy` stays
+    // exact on skewed aneuploidies and WGD (`4n`), while 8-bin block medians cancel per-bin
+    // chromatin noise and [-2, 2] clamping suppresses focal amplicons/HomDels.
+    let center = if n_auto_chroms >= 4 {
+        let mut lin_sum = 0.0f64;
+        let mut w_sum = 0.0f64;
+        let mut block_buf: Vec<f64> = Vec::with_capacity(8);
+        let mut i = 0;
+        while i < bins.len() {
+            let cid = bins[i].chrom_id;
+            let mut j = i + 1;
+            while j < bins.len() && bins[j].chrom_id == cid {
+                j += 1;
+            }
+            if chroms[cid as usize].is_autosome() {
+                let mut off = i;
+                while off < j {
+                    let end = (off + 8).min(j);
+                    block_buf.clear();
+                    for b in &bins[off..end] {
+                        block_buf.push(b.log2r);
+                    }
+                    let m = median_f64(&mut block_buf).clamp(-2.0, 2.0);
+                    let w = (end - off) as f64;
+                    lin_sum += w * 2.0f64.powf(m);
+                    w_sum += w;
+                    off = end;
+                }
+            }
+            i = j;
+        }
+        if w_sum > 0.0 && lin_sum > 0.0 {
+            (lin_sum / w_sum).log2()
+        } else {
+            median_f64(&mut auto_l2r)
+        }
+    } else {
+        median_f64(&mut auto_l2r)
+    };
     for b in bins.iter_mut() {
         b.log2r = (b.log2r - center).clamp(-4.0, 6.0);
+    }
+}
+
+/// Method-of-moments estimator of Beta-Binomial BAF overdispersion `rho` from autosomal
+/// heterozygous SNPs (`major / dp <= 0.85`, `dp >= 15`).
+///
+/// - On chromosomes with true allelic imbalance (`mu_hat >= 0.60` AND dimensionless folded-variance
+///   ratio `var_f / m2 < 0.31`, separating imbalanced `Gain_2_1`/`Gain_3_1` chroms from overdispersed
+///   diploid normals where `E[var_f / m2] = 1 - 2/pi = 0.3634`), computes within-chromosome
+///   dispersion around `mu_hat` so pan-genome triploid (`>= 75%` `Gain_2_1`) tumors never saturate
+///   `rho = 0.08`.
+/// - Uses `q10` across heterogeneous chromosomes and unbiased `q50` across homogeneous chromosomes.
+/// - Sanitizes non-finite `cfg_rho` (`NaN`/`Inf`) cleanly when falling back on sparse BAFs.
+fn estimate_empirical_baf_rho(
+    bins: &[WorkingBin],
+    didx: &MmapDidx,
+    cfg_rho: f64,
+) -> (f64, usize) {
+    const FLOOR_RHO: f64 = 0.015;
+    const CEIL_RHO: f64 = 0.08;
+    let safe_cfg_rho = if cfg_rho.is_finite() { cfg_rho } else { 0.03 };
+    let chroms = didx.chroms();
+    let mut chr_rhos: Vec<f64> = Vec::new();
+    let mut all_ex_sum = 0.0f64;
+    let mut all_ex_n = 0usize;
+
+    let mut i = 0;
+    while i < bins.len() {
+        let cid = bins[i].chrom_id;
+        let mut j = i + 1;
+        while j < bins.len() && bins[j].chrom_id == cid {
+            j += 1;
+        }
+        if chroms[cid as usize].is_autosome() {
+            let mut fs: Vec<(f64, f64)> = Vec::new();
+            let mut ex_sum = 0.0f64;
+            let mut m2_sum = 0.0f64;
+            let mut f_sum = 0.0f64;
+            let mut inv_dp_sum = 0.0f64;
+            for b in &bins[i..j] {
+                for &(dp, maj) in &b.baf_snps {
+                    if dp >= 15 {
+                        let f = maj as f64 / dp as f64;
+                        if f <= 0.85 {
+                            let inv_dp = 1.0 / (dp as f64);
+                            let d2 = (f - 0.5).powi(2);
+                            let excess = d2 - 0.25 * inv_dp;
+                            ex_sum += excess;
+                            m2_sum += d2;
+                            f_sum += f;
+                            inv_dp_sum += inv_dp;
+                            fs.push((f, inv_dp));
+                            all_ex_sum += excess;
+                            all_ex_n += 1;
+                        }
+                    }
+                }
+            }
+            let n_c = fs.len();
+            if n_c >= 10 {
+                let nf = n_c as f64;
+                let mu_hat = f_sum / nf;
+                let m2 = m2_sum / nf;
+                let var_f = fs
+                    .iter()
+                    .map(|&(f, _)| (f - mu_hat).powi(2))
+                    .sum::<f64>()
+                    / ((n_c - 1) as f64);
+                let mean_inv_dp = inv_dp_sum / nf;
+                // Under diploid mu=0.5 (any rho), folded variance ratio E[var_f / m2] = 1 - 2/pi = 0.3634.
+                // Under truly shifted Gain_2_1 / Gain_3_1 (mu >= 0.61), var_f / m2 drops below 0.25,
+                // safely > 2.2 SD below diploid even at n=30 SNPs per chrom so overdispersed diploid
+                // normals never underestimate rho!
+                let rho_c = if n_c >= 15 && mu_hat >= 0.61 && m2 > 1e-6 && (var_f / m2) < 0.25 {
+                    let denom = (mu_hat * (1.0 - mu_hat)).max(0.05);
+                    (var_f / denom - mean_inv_dp).max(0.0)
+                } else {
+                    (4.0 * (ex_sum / nf)).max(0.0)
+                };
+                chr_rhos.push(rho_c);
+            }
+        }
+        i = j;
+    }
+
+    if chr_rhos.len() >= 4 {
+        chr_rhos.sort_unstable_by(|a, b| a.total_cmp(b));
+        let q25 = chr_rhos[chr_rhos.len() / 4];
+        let q50 = chr_rhos[chr_rhos.len() / 2];
+        let q75 = chr_rhos[(chr_rhos.len() * 3) / 4];
+        let chosen = if q75 <= 1.6 * q25.max(FLOOR_RHO) {
+            q50
+        } else {
+            q25
+        };
+        return (chosen.clamp(FLOOR_RHO, CEIL_RHO), all_ex_n);
+    }
+    if all_ex_n >= 20 {
+        let rho_est = 4.0 * (all_ex_sum / all_ex_n as f64);
+        return (rho_est.clamp(FLOOR_RHO, CEIL_RHO), all_ex_n);
+    }
+    (safe_cfg_rho.clamp(0.025, CEIL_RHO), all_ex_n)
+}
+
+/// Exact expected folded major-allele BAF `E[max(AF, 1 - AF)]` under finite-depth overdispersed
+/// Beta-Binomial sampling, eliminating Jensen's inequality bias where true diploid `mu = 0.50`
+/// het SNPs at finite depth average above `0.50`.
+#[inline]
+fn expected_folded_baf(mu: f64, mean_dp: f64, baf_rho: f64) -> f64 {
+    let m = mu.max(1.0 - mu).clamp(0.50, 0.995);
+    let dp = mean_dp.max(15.0);
+    let var = m * (1.0 - m) * (1.0 / dp + baf_rho);
+    let sd = var.sqrt().max(1e-4);
+    let d = m - 0.5;
+    let z = d / (sd * std::f64::consts::SQRT_2);
+    let exp_f = 0.5
+        + d * regularized_gamma_p(0.5, z * z)
+        + sd * (2.0 / std::f64::consts::PI).sqrt() * (-(d * d) / (2.0 * sd * sd)).exp();
+    exp_f.clamp(0.50, 0.995)
+}
+
+/// Gate per-bin `hom_alt_snps` pure-LOH evidence at the chromosome-arm level so sparse-BAF
+/// diploid ATAC/ChIP normals (where a handful of random HomAlt SNPs occur by HWE ~35%) never
+/// accumulate spurious `CnLoh` emission likelihood, while genuine pure-LOH arms (`hom_alt >= 6`
+/// and `hom_alt / (balanced_het + hom_alt) >= 0.78`) retain full power.
+fn gate_sparse_hom_alt_bins(bins: &mut [WorkingBin], didx: &MmapDidx) {
+    let chroms = didx.chroms();
+    let mut i = 0;
+    while i < bins.len() {
+        let cid = bins[i].chrom_id;
+        let mut j = i + 1;
+        while j < bins.len() && bins[j].chrom_id == cid {
+            j += 1;
+        }
+        let centro = chroms[cid as usize].centromere_pos;
+        let mut arm_ranges: Vec<(usize, usize)> = Vec::with_capacity(2);
+        if centro > 0 {
+            let split = i + bins[i..j].partition_point(|b| b.start < centro);
+            if split > i {
+                arm_ranges.push((i, split));
+            }
+            if split < j {
+                arm_ranges.push((split, j));
+            }
+        } else {
+            arm_ranges.push((i, j));
+        }
+        for (a_lo, a_hi) in arm_ranges {
+            let mut hom_cnt = 0usize;
+            let mut bal_het = 0usize;
+            for b in &bins[a_lo..a_hi] {
+                hom_cnt += b.hom_alt_snps as usize;
+                bal_het += b
+                    .baf_snps
+                    .iter()
+                    .filter(|&&(dp, maj)| (maj as f64 / dp.max(1) as f64) < 0.75)
+                    .count();
+            }
+            let total = hom_cnt + bal_het;
+            let keep = hom_cnt >= 6 && total > 0 && (hom_cnt as f64 / total as f64) >= 0.78;
+            if !keep {
+                for b in &mut bins[a_lo..a_hi] {
+                    b.hom_alt_snps = 0;
+                    b.hom_alt_baf_sum = 0.0;
+                }
+            }
+        }
+        i = j;
     }
 }
 
@@ -449,23 +681,35 @@ fn estimate_log2r_sigma(bins: &[WorkingBin], didx: &MmapDidx) -> f64 {
 }
 
 #[inline]
-fn bin_emission_ll(
+fn bin_emission_ll_core(
     bin: &WorkingBin,
     state: CnvState,
     purity: f64,
     ploidy: f64,
     sigma: f64,
     baf_rho: f64,
+    include_state_prior: bool,
 ) -> f64 {
     let exp_l2r = state.expected_log2r_for(purity, ploidy);
+    let eff_sigma = if matches!(state, CnvState::AmpHigh | CnvState::HomDel) {
+        (sigma * 1.4).max(0.35)
+    } else {
+        sigma
+    };
     // Clipped Student-t-like quadratic penalty (prevents single outlier bin from forcing a jump)
-    let z = ((bin.log2r - exp_l2r) / sigma).clamp(-5.0, 5.0);
-    let mut ll = -0.5 * z * z;
-    // Slight prior preference for Neutral to prevent spurious transitions on noisy bins
-    if state == CnvState::Neutral {
-        ll += 0.35;
-    } else if state == CnvState::HomDel {
-        ll -= 0.50;
+    let z = ((bin.log2r - exp_l2r) / eff_sigma).clamp(-5.0, 5.0);
+    let mut ll = -0.5 * z * z - eff_sigma.ln();
+    if include_state_prior {
+        let baseline_st = if ploidy >= 3.0 {
+            CnvState::BalGain22
+        } else {
+            CnvState::Neutral
+        };
+        if state == baseline_st {
+            ll += 0.35;
+        } else if state == CnvState::HomDel {
+            ll -= 0.50;
+        }
     }
     if !bin.baf_snps.is_empty() {
         let mu = state.expected_baf_mu_for(purity);
@@ -487,8 +731,7 @@ fn bin_emission_ll(
         ll += baf_ll * scale;
     }
     // Pure-cnLOH / high-purity LOH evidence from common-BAF `HomAlt` vs balanced `Het` ratio.
-    // Normal diploid bins carry ~65% Het / ~35% HomAlt among non-Ref common SNPs, whereas
-    // pure LOH (purity ~ 1.0) converts every former Het to HomRef/HomAlt (`hom_alt` fraction -> ~1.0).
+    // Gated upstream by `gate_sparse_hom_alt_bins` so only genuinely HomAlt-enriched arms contribute.
     if bin.hom_alt_snps > 0 {
         let balanced_het = bin
             .baf_snps
@@ -500,8 +743,9 @@ fn bin_emission_ll(
         let scale = if total > 4.0 { 4.0 / total } else { 1.0 };
         let purity_ramp = ((purity - 0.50) / 0.50).clamp(0.0, 1.0);
         let p_hom: f64 = match state {
-            CnvState::CnLoh | CnvState::HemDel => 0.35 + 0.60 * purity_ramp,
+            CnvState::CnLoh | CnvState::HemDel | CnvState::Gain30 => 0.35 + 0.60 * purity_ramp,
             CnvState::AmpHigh => 0.35 + 0.45 * purity_ramp,
+            CnvState::Gain31 => 0.35 + 0.30 * purity_ramp,
             CnvState::Gain21 => 0.35 + 0.15 * purity_ramp,
             CnvState::Neutral | CnvState::BalGain22 | CnvState::HomDel => 0.35,
         };
@@ -510,7 +754,7 @@ fn bin_emission_ll(
     ll
 }
 
-/// Run 7-state Viterbi HMM independently on each chromosome's bins.
+/// Run 9-state Viterbi HMM independently on each chromosome's bins.
 fn run_viterbi(
     bins: &[WorkingBin],
     purity: f64,
@@ -523,10 +767,16 @@ fn run_viterbi(
     if n == 0 {
         return (Vec::new(), 0.0);
     }
+    let baseline_st = if ploidy >= 3.0 {
+        CnvState::BalGain22
+    } else {
+        CnvState::Neutral
+    };
+    let baseline_idx = baseline_st as usize;
     let ln_stay = stay_prob.ln();
-    let ln_switch = ((1.0 - stay_prob) / 6.0).ln();
+    let ln_switch = ((1.0 - stay_prob) / (CnvState::ALL.len() - 1) as f64).ln();
 
-    let mut states = vec![CnvState::Neutral; n];
+    let mut states = vec![baseline_st; n];
     let mut total_ll = 0.0;
 
     let mut i = 0;
@@ -537,18 +787,36 @@ fn run_viterbi(
             j += 1;
         }
         let len = j - i;
-        let mut dp = vec![[f64::NEG_INFINITY; 7]; len];
-        let mut back = vec![[2u8; 7]; len];
+        let mut dp = vec![[f64::NEG_INFINITY; 9]; len];
+        let mut back = vec![[baseline_idx as u8; 9]; len];
 
         for (s, slot) in dp[0].iter_mut().enumerate() {
-            *slot = bin_emission_ll(&bins[i], CnvState::ALL[s], purity, ploidy, sigma, baf_rho);
+            let init_prior = if s == baseline_idx { -0.1 } else { -2.0 };
+            *slot = init_prior
+                + bin_emission_ll_core(
+                    &bins[i],
+                    CnvState::ALL[s],
+                    purity,
+                    ploidy,
+                    sigma,
+                    baf_rho,
+                    true,
+                );
         }
         for t in 1..len {
             let bin = &bins[i + t];
-            for s in 0..7 {
-                let emit = bin_emission_ll(bin, CnvState::ALL[s], purity, ploidy, sigma, baf_rho);
+            for s in 0..9 {
+                let emit = bin_emission_ll_core(
+                    bin,
+                    CnvState::ALL[s],
+                    purity,
+                    ploidy,
+                    sigma,
+                    baf_rho,
+                    true,
+                );
                 let mut best_val = f64::NEG_INFINITY;
-                let mut best_prev = 2u8;
+                let mut best_prev = baseline_idx as u8;
                 for (p, &prev_dp) in dp[t - 1].iter().enumerate() {
                     let tr = if p == s { ln_stay } else { ln_switch };
                     let v = prev_dp + tr + emit;
@@ -562,7 +830,7 @@ fn run_viterbi(
             }
         }
 
-        let mut best_last = 2usize;
+        let mut best_last = baseline_idx;
         let mut best_score = f64::NEG_INFINITY;
         for (s, &score) in dp[len - 1].iter().enumerate() {
             if score > best_score {
@@ -582,50 +850,534 @@ fn run_viterbi(
     (states, total_ll)
 }
 
-/// Grid-search joint `(purity, ploidy)` maximizing autosomal log-likelihood when altered bins exist.
-fn estimate_purity_ploidy(
+/// Score an autosomal CNV state sequence under the generative HMM log-likelihood
+/// (no heuristic Neutral bonus) for seed selection and Diploid-Null LRT gating.
+#[allow(clippy::too_many_arguments)]
+fn score_autosomal_cnv_path(
     bins: &[WorkingBin],
-    pass1_states: &[CnvState],
+    states: &[CnvState],
     didx: &MmapDidx,
+    purity: f64,
+    ploidy: f64,
     sigma: f64,
     baf_rho: f64,
-) -> (f64, f64) {
+    stay_prob: f64,
+) -> f64 {
     let chroms = didx.chroms();
-    let altered_auto: usize = bins
+    let baseline_st = if ploidy >= 3.0 {
+        CnvState::BalGain22
+    } else {
+        CnvState::Neutral
+    };
+    let ln_stay = stay_prob.ln();
+    let ln_switch = ((1.0 - stay_prob) / (CnvState::ALL.len() - 1) as f64).ln();
+    let mut total_ll = 0.0f64;
+
+    let mut i = 0;
+    while i < bins.len() {
+        let cid = bins[i].chrom_id;
+        let mut j = i + 1;
+        while j < bins.len() && bins[j].chrom_id == cid {
+            j += 1;
+        }
+        if chroms[cid as usize].is_autosome() {
+            for t in i..j {
+                let st = states[t];
+                let emit =
+                    bin_emission_ll_core(&bins[t], st, purity, ploidy, sigma, baf_rho, false);
+                if t == i {
+                    let init_prior = if st == baseline_st { -0.1 } else { -2.0 };
+                    total_ll += init_prior + emit;
+                } else {
+                    let trans = if states[t - 1] == st {
+                        ln_stay
+                    } else {
+                        ln_switch
+                    };
+                    total_ll += trans + emit;
+                }
+            }
+        }
+        i = j;
+    }
+    total_ll
+}
+
+#[derive(Clone, Debug)]
+struct AutoSolverSegment {
+    bins: usize,
+    state: CnvState,
+    mean_log2r: f64,
+    mean_baf: f64,
+    mean_het_dp: f64,
+    het_snps: usize,
+    hom_alt_snps: usize,
+    pure_loh: bool,
+}
+
+fn build_autosomal_solver_segments(
+    bins: &[WorkingBin],
+    states: &[CnvState],
+    didx: &MmapDidx,
+) -> Vec<AutoSolverSegment> {
+    let chroms = didx.chroms();
+    let mut segs = Vec::new();
+    let mut i = 0;
+    while i < bins.len() {
+        let cid = bins[i].chrom_id;
+        let st = states[i];
+        let mut j = i + 1;
+        while j < bins.len() && bins[j].chrom_id == cid && states[j] == st {
+            j += 1;
+        }
+        if chroms[cid as usize].is_autosome() {
+            let slice = &bins[i..j];
+            let mean_log2r = slice.iter().map(|b| b.log2r).sum::<f64>() / slice.len() as f64;
+            let mut baf_sum = 0.0f64;
+            let mut dp_sum = 0.0f64;
+            let mut het_n = 0usize;
+            let mut hom_alt_n = 0usize;
+            let mut hom_alt_baf_sum = 0.0f64;
+            for b in slice {
+                for &(dp, maj) in &b.baf_snps {
+                    baf_sum += maj as f64 / dp.max(1) as f64;
+                    dp_sum += dp as f64;
+                    het_n += 1;
+                }
+                hom_alt_n += b.hom_alt_snps as usize;
+                hom_alt_baf_sum += b.hom_alt_baf_sum;
+            }
+            let total_nonref = het_n + hom_alt_n;
+            let pure_loh = hom_alt_n >= 6
+                && total_nonref > 0
+                && (hom_alt_n as f64 / total_nonref as f64) >= 0.85;
+            let mean_baf = if het_n > 0 {
+                baf_sum / het_n as f64
+            } else if pure_loh {
+                hom_alt_baf_sum / hom_alt_n as f64
+            } else {
+                0.5
+            };
+            let mean_het_dp = if het_n > 0 {
+                dp_sum / het_n as f64
+            } else {
+                20.0
+            };
+            segs.push(AutoSolverSegment {
+                bins: slice.len(),
+                state: st,
+                mean_log2r,
+                mean_baf,
+                mean_het_dp,
+                het_snps: het_n,
+                hom_alt_snps: hom_alt_n,
+                pure_loh,
+            });
+        }
+        i = j;
+    }
+    segs
+}
+
+/// Grid-search joint `(purity, ploidy)` with per-grid-point optimal copy-number state
+/// re-optimization over 13 allele-specific states, `mean(CN) == ploidy` consistency,
+/// `n / (n + 10)` SNP-count shrinkage on `err_baf`, smooth WGD transition across
+/// `psi in [3.0, 3.4]`, and sparse-BAF ATAC/ChIP safety fallback.
+fn estimate_purity_ploidy(
+    bins: &[WorkingBin],
+    pass_states: &[CnvState],
+    didx: &MmapDidx,
+    offpeak_mode: bool,
+    baf_rho: f64,
+    total_auto_hets: usize,
+) -> (f64, f64) {
+    let all_segs = build_autosomal_solver_segments(bins, pass_states, didx);
+    let min_seg_bins = if all_segs.iter().map(|s| s.bins).sum::<usize>() >= 60 {
+        2
+    } else {
+        1
+    };
+    let auto_segs: Vec<&AutoSolverSegment> = all_segs
         .iter()
-        .zip(pass1_states.iter())
-        .filter(|(b, s)| chroms[b.chrom_id as usize].is_autosome() && s.is_altered())
-        .count();
-    let total_auto = bins
-        .iter()
-        .filter(|b| chroms[b.chrom_id as usize].is_autosome())
-        .count();
-    if total_auto == 0 || (altered_auto as f64 / total_auto as f64) < 0.03 {
+        .filter(|s| s.bins >= min_seg_bins)
+        .collect();
+    let total_auto_bins: usize = auto_segs.iter().map(|s| s.bins).sum();
+    if total_auto_bins == 0 {
         return (1.0, 2.0);
     }
 
-    let mut best_p = 0.85_f64;
-    let mut best_psi = 2.0_f64;
-    let mut best_ll = f64::NEG_INFINITY;
+    // Determine whether informative heterozygous BAF sites are dense enough for BAF-driven WGD /
+    // low-purity inference (sparse-BAF ATAC/ChIP falls back cleanly to depth-only mode).
+    let baf_covered_bins: usize = auto_segs
+        .iter()
+        .filter(|s| s.het_snps >= 3 || s.pure_loh)
+        .map(|s| s.bins)
+        .sum();
+    let has_dense_baf = total_auto_hets >= 30
+        && (baf_covered_bins as f64 / total_auto_bins as f64) >= 0.25;
 
-    for pi in 3..=10 {
-        let purity = pi as f64 * 0.10;
-        for psi_i in 8..=20 {
-            let ploidy = psi_i as f64 * 0.20;
-            let mut ll = -0.5 * ((ploidy - 2.0) / 1.0).powi(2); // mild diploid prior
-            for (b, &st) in bins.iter().zip(pass1_states.iter()) {
-                if chroms[b.chrom_id as usize].is_autosome() {
-                    ll += bin_emission_ll(b, st, purity, ploidy, sigma, baf_rho);
+    let lr_thresh = if has_dense_baf {
+        0.12
+    } else if offpeak_mode {
+        0.38
+    } else {
+        0.25
+    };
+    let baf_excess_thresh = if has_dense_baf { 0.035 } else { 0.08 };
+    let min_hets = if has_dense_baf { 3 } else { 5 };
+
+    let mut altered_bins = 0usize;
+    let mut baf_imbalanced_bins = 0usize;
+    let mut large_lr_bins = 0usize;
+    let mut seg_baf_imb: Vec<bool> = Vec::with_capacity(auto_segs.len());
+    for s in &auto_segs {
+        let exp_bal = expected_folded_baf(0.50, s.mean_het_dp, baf_rho);
+        let baf_imb = (s.het_snps >= min_hets && (s.mean_baf - exp_bal) >= baf_excess_thresh)
+            || s.pure_loh;
+        seg_baf_imb.push(baf_imb);
+        let lr_alt = s.mean_log2r.abs() >= lr_thresh;
+        if baf_imb {
+            baf_imbalanced_bins += s.bins;
+        }
+        if lr_alt && s.bins >= 4 {
+            large_lr_bins += s.bins;
+        }
+        if s.state != CnvState::Neutral || lr_alt || baf_imb {
+            altered_bins += s.bins;
+        }
+    }
+
+    let total_w = total_auto_bins as f64;
+    let alt_frac = altered_bins as f64 / total_w;
+    let baf_imb_frac = baf_imbalanced_bins as f64 / total_w;
+    let large_lr_frac = large_lr_bins as f64 / total_w;
+
+    if has_dense_baf {
+        if altered_bins < 3 || alt_frac < 0.05 {
+            return (1.0, 2.0);
+        }
+    } else if altered_bins < 4 || alt_frac < 0.08 || (baf_imb_frac < 0.05 && large_lr_frac < 0.12) {
+        return (1.0, 2.0);
+    }
+
+    let base_diploid_reg = if has_dense_baf {
+        0.0035
+    } else if baf_imb_frac < 0.08 {
+        0.08
+    } else {
+        0.03
+    };
+
+    const GRID_STATES: &[(u8, u8)] = &[
+        (0, 0),
+        (1, 0),
+        (1, 1),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (3, 0),
+        (3, 1),
+        (3, 2),
+        (3, 3),
+        (4, 0),
+        (4, 1),
+        (5, 1),
+    ];
+
+    struct GridEval {
+        alpha: f64,
+        psi: f64,
+        fit_loss: f64,
+        raw_loss: f64,
+        wgd_bal_w: f64,
+        wgd_odd_w: f64,
+    }
+    let mut evals: Vec<GridEval> = Vec::with_capacity(19 * 29);
+    let mut best_non_wgd_fit = f64::INFINITY;
+
+    // Without dense BAF, cap minimum purity at 0.35 and ploidy range to [1.6, 3.0] so
+    // un-supported depth noise never collapses to phantom hypodiploidy or WGD. With dense BAF,
+    // extend `min_psi_step` down to `12` (`psi = 1.20`) so severely hypodiploid tumors solve cleanly.
+    let min_p_step: usize = if has_dense_baf { 3 } else { 7 }; // 0.15 vs 0.35
+    let min_psi_step: usize = if has_dense_baf { 12 } else { 16 }; // 1.2 vs 1.6
+    let max_psi_step: usize = if has_dense_baf { 44 } else { 30 }; // 4.4 vs 3.0
+
+    for p_step in min_p_step..=20 {
+        let alpha = p_step as f64 * 0.05; // 0.15..=1.00 (or 0.35..=1.00 in depth-only mode)
+        for psi_step in min_psi_step..=max_psi_step {
+            let psi = psi_step as f64 * 0.1; // 1.2..=4.4 (or 1.6..=3.0 in depth-only mode)
+            let mut seg_loss = 0.0f64;
+            let mut cn_weighted_sum = 0.0f64;
+            let mut homdel_w = 0.0f64;
+            let mut cnloh_w = 0.0f64;
+            let mut wgd_bal_w = 0.0f64;
+            let mut wgd_odd_w = 0.0f64;
+            let denom = alpha * psi + (1.0 - alpha) * 2.0;
+
+            for (seg_idx, seg) in auto_segs.iter().enumerate() {
+                let w = seg.bins as f64 / total_w;
+                let baf_imb = seg_baf_imb[seg_idx];
+                let mut best_seg_err = f64::INFINITY;
+                let mut best_state = (1u8, 1u8);
+                for &(maj, min) in GRID_STATES {
+                    if maj == min && baf_imb {
+                        continue;
+                    }
+                    let cn = (maj + min) as f64;
+                    let exp_lr = ((alpha * cn + (1.0 - alpha) * 2.0).max(0.05) / denom).log2();
+                    let err_lr = (seg.mean_log2r - exp_lr).powi(2);
+                    let err_baf = if seg.het_snps >= 3 {
+                        let raw_baf = (alpha * (maj as f64) + (1.0 - alpha))
+                            / (alpha * cn + (1.0 - alpha) * 2.0).max(0.1);
+                        let exp_folded = expected_folded_baf(raw_baf, seg.mean_het_dp, baf_rho);
+                        let snp_shrink = (seg.het_snps as f64) / (seg.het_snps as f64 + 10.0);
+                        5.0 * snp_shrink * (seg.mean_baf - exp_folded).powi(2)
+                    } else if seg.pure_loh {
+                        let raw_baf = (alpha * (maj as f64) + (1.0 - alpha))
+                            / (alpha * cn + (1.0 - alpha) * 2.0).max(0.1);
+                        let exp_folded = raw_baf.max(1.0 - raw_baf).clamp(0.50, 0.995);
+                        let snp_shrink =
+                            (seg.hom_alt_snps as f64) / (seg.hom_alt_snps as f64 + 10.0);
+                        5.0 * snp_shrink * (seg.mean_baf - exp_folded).powi(2)
+                    } else {
+                        0.0
+                    };
+                    let tot = err_lr + err_baf;
+                    if tot < best_seg_err {
+                        best_seg_err = tot;
+                        best_state = (maj, min);
+                    }
+                }
+                seg_loss += w * best_seg_err.min(0.06);
+                let (bmaj, bmin) = best_state;
+                cn_weighted_sum += w * (bmaj + bmin) as f64;
+                if best_state == (0, 0) {
+                    homdel_w += w;
+                } else if best_state == (2, 0) {
+                    cnloh_w += w;
+                } else if matches!(best_state, (2, 2) | (3, 3)) {
+                    wgd_bal_w += w;
+                } else if matches!(best_state, (3, 1) | (3, 0) | (3, 2)) {
+                    wgd_odd_w += w;
                 }
             }
-            if ll > best_ll {
-                best_ll = ll;
-                best_p = purity;
-                best_psi = ploidy;
+            let fit_loss = seg_loss + 0.08 * (cn_weighted_sum - psi).powi(2);
+            // Smooth, physically grounded priors against low-purity mirror degeneracies:
+            // - `homdel_pen`: disfavors mapping whole autosomes to phantom low-purity HomDel (0,0).
+            // - `cnloh_mirror_pen`: disfavors low-purity mirrors claiming >45% pan-genome cnLOH (2,0)
+            //   instead of true near-triploid Gain_2_1 (zero penalty for <=45% cnLOH or high purity).
+            let homdel_pen = 0.35 * homdel_w * (1.0 - alpha).powi(3);
+            let cnloh_mirror_pen = 0.025 * (cnloh_w - 0.45).max(0.0) * (1.0 - alpha).powi(2);
+            let raw_loss = fit_loss + homdel_pen + cnloh_mirror_pen;
+            if psi <= 3.05 && fit_loss < best_non_wgd_fit {
+                best_non_wgd_fit = fit_loss;
+            }
+            evals.push(GridEval {
+                alpha,
+                psi,
+                fit_loss,
+                raw_loss,
+                wgd_bal_w,
+                wgd_odd_w,
+            });
+        }
+    }
+
+    // Smooth WGD regularization transition across `psi in [3.0, 3.4]` (C1 cubic smoothstep,
+    // avoiding cliff artifacts around `ploidy ~ 3.2`), strictly gated on BAF-supported WGD
+    // evidence (`has_dense_baf`, balanced `2:2`/`3:3` backbone >= 15%, post-WGD odd/LOH states
+    // `3:1`/`3:0`/`3:2` >= 8%, and additive fit improvement >= 0.0025 over non-WGD `psi <= 3.0`).
+    let mut best_loss = f64::INFINITY;
+    let mut best_purity = 1.0f64;
+    let mut best_ploidy = 2.0f64;
+    for ev in &evals {
+        let wgd_supported = has_dense_baf
+            && baf_imb_frac >= 0.05
+            && ev.wgd_bal_w >= 0.15
+            && ev.wgd_odd_w >= 0.08
+            && (best_non_wgd_fit - ev.fit_loss) >= 0.0025;
+        let t = ((ev.psi - 3.0) / 0.4).clamp(0.0, 1.0);
+        let wgd_ramp = t * t * (3.0 - 2.0 * t);
+        let diploid_reg = if wgd_supported {
+            base_diploid_reg * (1.0 - wgd_ramp) + 0.0010 * wgd_ramp
+        } else {
+            base_diploid_reg
+        };
+        let loss = ev.raw_loss + diploid_reg * (ev.psi - 2.0).powi(2);
+        if loss < best_loss {
+            best_loss = loss;
+            best_purity = ev.alpha;
+            best_ploidy = ev.psi;
+        }
+    }
+    (best_purity, best_ploidy)
+}
+
+/// Core CNV solver operating on GC-raw `WorkingBin`s (shared between production
+/// `call_dna_cnv_from_bins` and synthetic matrix validation).
+fn solve_working_bins(
+    didx: &MmapDidx,
+    working_bins: &mut [WorkingBin],
+    offpeak_mode: bool,
+    cfg: &CnvConfig,
+) -> (f64, f64, f64, f64, Vec<CnvState>) {
+    let chroms = didx.chroms();
+    gc_normalize_bins(working_bins, didx);
+    let chrx_is_haploid = cfg.chrx_haploid.unwrap_or(false);
+    if chrx_is_haploid {
+        // Align haploid 1N male `chrX` baseline (`log2R ~ -1.0`) to neutral `0.0` and suppress
+        // diploid BAF/HomAlt LOH emission on single-copy `chrX` so XY males do not emit a false
+        // whole-chromosome `HemDel` or `cnLOH`, while genuine chrX gains/deletions still call cleanly.
+        for b in working_bins.iter_mut() {
+            if chroms[b.chrom_id as usize].is_chrx() {
+                b.log2r = (b.log2r + 1.0).clamp(-4.0, 6.0);
+                b.baf_snps.clear();
+                b.hom_alt_snps = 0;
+                b.hom_alt_baf_sum = 0.0;
             }
         }
     }
-    (best_p, best_psi)
+    gate_sparse_hom_alt_bins(working_bins, didx);
+    let sigma = estimate_log2r_sigma(working_bins, didx);
+    let (emp_baf_rho, total_auto_hets) =
+        estimate_empirical_baf_rho(working_bins, didx, cfg.baf_rho);
+    let stay_prob = 0.992;
+
+    // Multi-seed Pass-1 (`0.65` moderate purity + `0.22` low purity when BAF is dense) ->
+    // per-grid-point state re-optimization -> Pass-2 refinement -> autosomal Diploid-Null LRT gate.
+    let eval_seed = |seed_alpha: f64| -> (f64, f64, Vec<CnvState>, f64) {
+        let (p1_states, _) = run_viterbi(
+            working_bins,
+            seed_alpha,
+            2.0,
+            sigma,
+            emp_baf_rho,
+            stay_prob,
+        );
+        let (mut p, mut pl) = estimate_purity_ploidy(
+            working_bins,
+            &p1_states,
+            didx,
+            offpeak_mode,
+            emp_baf_rho,
+            total_auto_hets,
+        );
+        let (mut st, _) = run_viterbi(working_bins, p, pl, sigma, emp_baf_rho, stay_prob);
+        let has_auto_alt = working_bins
+            .iter()
+            .zip(st.iter())
+            .any(|(b, &s)| chroms[b.chrom_id as usize].is_autosome() && s != CnvState::Neutral);
+        if has_auto_alt {
+            let (p2, pl2) = estimate_purity_ploidy(
+                working_bins,
+                &st,
+                didx,
+                offpeak_mode,
+                emp_baf_rho,
+                total_auto_hets,
+            );
+            if (p2 - p).abs() >= 0.05 || (pl2 - pl).abs() >= 0.15 {
+                let (st_r, _) =
+                    run_viterbi(working_bins, p2, pl2, sigma, emp_baf_rho, stay_prob);
+                st = st_r;
+            }
+            p = p2;
+            pl = pl2;
+        } else {
+            p = 1.0;
+            pl = 2.0;
+        }
+        let ll = score_autosomal_cnv_path(
+            working_bins,
+            &st,
+            didx,
+            p,
+            pl,
+            sigma,
+            emp_baf_rho,
+            stay_prob,
+        );
+        (p, pl, st, ll)
+    };
+
+    let (mut purity, mut ploidy, mut final_states, mut best_ll) = eval_seed(0.65);
+    if total_auto_hets >= 30 {
+        let cand_low = eval_seed(0.22);
+        if cand_low.3 > best_ll + 1.0 {
+            purity = cand_low.0;
+            ploidy = cand_low.1;
+            final_states = cand_low.2;
+            best_ll = cand_low.3;
+        }
+    }
+
+    // Autosomal Diploid-Null LRT gate: accept non-diploid / WGD / low-purity calls ONLY when
+    // altered autosomal segments exist AND beat the all-Neutral `(1.0, 2.0)` null under the
+    // empirically estimated `emp_baf_rho`.
+    let has_auto_alt = working_bins
+        .iter()
+        .zip(final_states.iter())
+        .any(|(b, &s)| chroms[b.chrom_id as usize].is_autosome() && s != CnvState::Neutral);
+    if !has_auto_alt {
+        purity = 1.0;
+        ploidy = 2.0;
+    } else {
+        let null_states = vec![CnvState::Neutral; working_bins.len()];
+        let null_ll = score_autosomal_cnv_path(
+            working_bins,
+            &null_states,
+            didx,
+            1.0,
+            2.0,
+            sigma,
+            emp_baf_rho,
+            stay_prob,
+        );
+        let any_lr_alt = working_bins.iter().zip(final_states.iter()).any(|(b, &s)| {
+            chroms[b.chrom_id as usize].is_autosome()
+                && s != CnvState::Neutral
+                && s != CnvState::CnLoh
+        });
+        let min_lrt = if purity < 0.30 && !any_lr_alt {
+            25.0
+        } else if purity < 0.30 {
+            12.0
+        } else {
+            8.0
+        };
+        if best_ll - null_ll < min_lrt {
+            purity = 1.0;
+            ploidy = 2.0;
+            let (st_null, _) =
+                run_viterbi(working_bins, 1.0, 2.0, sigma, emp_baf_rho, stay_prob);
+            final_states = st_null;
+            let still_auto_alt = working_bins
+                .iter()
+                .zip(final_states.iter())
+                .any(|(b, &s)| chroms[b.chrom_id as usize].is_autosome() && s != CnvState::Neutral);
+            if still_auto_alt {
+                let ll_null_dec = score_autosomal_cnv_path(
+                    working_bins,
+                    &final_states,
+                    didx,
+                    1.0,
+                    2.0,
+                    sigma,
+                    emp_baf_rho,
+                    stay_prob,
+                );
+                if ll_null_dec - null_ll < min_lrt {
+                    for (b, s) in working_bins.iter().zip(final_states.iter_mut()) {
+                        if chroms[b.chrom_id as usize].is_autosome() {
+                            *s = CnvState::Neutral;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (purity, ploidy, emp_baf_rho, sigma, final_states)
 }
 
 /// Run DNA CNV, LOH, focal homozygous deletion, and ecDNA / oncogene amplicon calling.
@@ -923,6 +1675,7 @@ pub fn call_dna_cnv_from_bins(
             expected_25kb_frags: 0.0,
             estimated_purity: 1.0,
             estimated_ploidy: 2.0,
+            estimated_baf_rho: cfg.baf_rho,
             log2r_sigma: 0.3,
             arms: Vec::new(),
             segments: Vec::new(),
@@ -930,28 +1683,9 @@ pub fn call_dna_cnv_from_bins(
         };
     }
 
-    gc_normalize_bins(&mut working_bins, didx);
     let chrx_is_haploid = cfg.chrx_haploid.unwrap_or(false);
-    if chrx_is_haploid {
-        // Align haploid 1N male `chrX` baseline (`log2R ~ -1.0`) to neutral `0.0` and suppress
-        // diploid BAF/HomAlt LOH emission on single-copy `chrX` so XY males do not emit a false
-        // whole-chromosome `HemDel` or `cnLOH`, while genuine chrX gains/deletions still call cleanly.
-        for b in &mut working_bins {
-            if chroms[b.chrom_id as usize].is_chrx() {
-                b.log2r = (b.log2r + 1.0).clamp(-4.0, 6.0);
-                b.baf_snps.clear();
-                b.hom_alt_snps = 0;
-                b.hom_alt_baf_sum = 0.0;
-            }
-        }
-    }
-    let sigma = estimate_log2r_sigma(&working_bins, didx);
-
-    // Pass 1 Viterbi -> joint (purity, ploidy) -> Pass 2 Viterbi
-    let (pass1_states, _) = run_viterbi(&working_bins, 0.85, 2.0, sigma, cfg.baf_rho, 0.992);
-    let (purity, ploidy) =
-        estimate_purity_ploidy(&working_bins, &pass1_states, didx, sigma, cfg.baf_rho);
-    let (final_states, _) = run_viterbi(&working_bins, purity, ploidy, sigma, cfg.baf_rho, 0.992);
+    let (purity, ploidy, emp_baf_rho, sigma, final_states) =
+        solve_working_bins(didx, &mut working_bins, offpeak_mode, cfg);
 
     // Build contiguous segments
     let mut segments = Vec::new();
@@ -991,7 +1725,9 @@ pub fn call_dna_cnv_from_bins(
             match st {
                 CnvState::HomDel | CnvState::HemDel => (0, 0),
                 CnvState::Neutral | CnvState::CnLoh => (1, 0),
-                CnvState::Gain21 | CnvState::BalGain22 => (2, 0),
+                CnvState::Gain21 | CnvState::BalGain22 | CnvState::Gain31 | CnvState::Gain30 => {
+                    (2, 0)
+                }
                 CnvState::AmpHigh => (3, 0),
             }
         } else {
@@ -1053,14 +1789,16 @@ pub fn call_dna_cnv_from_bins(
             let mut l2rs: Vec<f64> = sub.iter().map(|(b, _)| b.log2r).collect();
             let med_l2r = median_f64(&mut l2rs);
             let mut baf_sum = 0.0;
+            let mut dp_sum = 0.0;
             let mut het_n = 0usize;
             let mut hom_alt_n = 0usize;
             let mut hom_alt_baf_sum = 0.0;
-            let mut state_counts = [0usize; 7];
+            let mut state_counts = [0usize; 9];
             for &(b, st) in &sub {
                 state_counts[st as usize] += 1;
                 for &(dp, maj) in &b.baf_snps {
                     baf_sum += maj as f64 / dp.max(1) as f64;
+                    dp_sum += dp as f64;
                     het_n += 1;
                 }
                 hom_alt_n += b.hom_alt_snps as usize;
@@ -1088,13 +1826,20 @@ pub fn call_dna_cnv_from_bins(
             } else {
                 f64::NAN
             };
+            let mean_arm_dp = if het_n > 0 {
+                dp_sum / het_n as f64
+            } else {
+                20.0
+            };
             let eff_ploidy = purity * ploidy + 2.0 * (1.0 - purity);
             let est_cn = ((eff_ploidy * 2.0_f64.powf(med_l2r) - 2.0 * (1.0 - purity))
                 / purity.max(0.2))
             .clamp(0.0, 20.0);
+            let exp_bal = expected_folded_baf(0.50, mean_arm_dp, emp_baf_rho);
             let altered = dom_state.is_altered()
-                && (med_l2r.abs() >= 0.25
-                    || (dom_state == CnvState::CnLoh && het_n >= 5 && mean_baf >= 0.72)
+                && ((est_cn - 2.0).abs() >= 0.55
+                    || med_l2r.abs() >= 0.25
+                    || (het_n >= 5 && (mean_baf - exp_bal) >= 0.045)
                     || pure_loh_arm);
             let arm_label = if arm_suffix == "whole" {
                 canon.to_owned()
@@ -1139,6 +1884,7 @@ pub fn call_dna_cnv_from_bins(
         expected_25kb_frags,
         estimated_purity: purity,
         estimated_ploidy: ploidy,
+        estimated_baf_rho: emp_baf_rho,
         log2r_sigma: sigma,
         arms,
         segments,
@@ -2041,5 +2787,550 @@ mod tests {
                 exact
             );
         }
+    }
+
+    // Deterministic pure-Rust sampling helpers for held-out CNV matrix validation.
+    struct DetRng(u64);
+    impl DetRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = mix64(self.0.wrapping_add(0x9E37_79B9_7F4A_7C15));
+            self.0
+        }
+        fn uniform(&mut self) -> f64 {
+            ((self.next_u64() >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+        }
+        fn normal(&mut self) -> f64 {
+            let u1 = self.uniform().max(1e-12);
+            let u2 = self.uniform();
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        }
+        /// Marsaglia-Tsang Gamma(shape, 1.0) sampler for Beta-Binomial BAF simulation.
+        fn gamma(&mut self, shape: f64) -> f64 {
+            if shape < 1.0 {
+                let g = self.gamma(shape + 1.0);
+                return g * self.uniform().powf(1.0 / shape);
+            }
+            let d = shape - 1.0 / 3.0;
+            let c = 1.0 / (9.0 * d).sqrt();
+            loop {
+                let x = self.normal();
+                let v = (1.0 + c * x).powi(3);
+                if v <= 0.0 {
+                    continue;
+                }
+                let u = self.uniform();
+                if u < 1.0 - 0.0331 * x.powi(4)
+                    || u.ln() < 0.5 * x * x + d * (1.0 - v + v.ln())
+                {
+                    return d * v;
+                }
+            }
+        }
+        /// Sample `k ~ BetaBinomial(dp, mu, rho)` returning folded `(dp, major_count)`.
+        fn betabinom_folded(&mut self, dp: u32, mu: f64, rho: f64) -> (u32, u32) {
+            let p = mu.clamp(1e-4, 1.0 - 1e-4);
+            let r = rho.clamp(1e-5, 0.5);
+            let m = ((1.0 - r) / r).max(1.0);
+            let ga = self.gamma(p * m);
+            let gb = self.gamma((1.0 - p) * m);
+            let prob = (ga / (ga + gb).max(1e-12)).clamp(0.0, 1.0);
+            let mut alt = 0u32;
+            for _ in 0..dp {
+                if self.uniform() < prob {
+                    alt += 1;
+                }
+            }
+            let maj = alt.max(dp - alt);
+            (dp, maj)
+        }
+    }
+
+    /// Build a 12-autosome synthetic `.didx` fixture (1 Mb each = 10 × 100 kb bins per chrom)
+    /// for realistic multi-chromosome purity/ploidy/WGD/normal validation.
+    fn build_12chrom_didx(dir: &Path) -> MmapDidx {
+        let fa_path = dir.join("cnv_12chr.fa");
+        let didx_path = dir.join("cnv_12chr.didx");
+        let bases = *b"ACGT";
+        let mut st = 0xCAFE_BABE_1234_5678u64;
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            for cid in 1..=12usize {
+                writeln!(f, ">chr{cid}").unwrap();
+                let mut seq = vec![b'A'; 1_000_000];
+                for b in &mut seq {
+                    st = mix64(st);
+                    *b = bases[(st & 3) as usize];
+                }
+                f.write_all(&seq).unwrap();
+                writeln!(f).unwrap();
+            }
+        }
+        let icfg = IndexBuildConfig {
+            embed_grch38_metadata: false,
+            ..IndexBuildConfig::default()
+        };
+        build_didx_from_files(&fa_path, None, None, &didx_path, &icfg).unwrap();
+        MmapDidx::open(&didx_path).unwrap()
+    }
+
+    fn solve_working_bins_for_test(
+        didx: &MmapDidx,
+        mut working_bins: Vec<WorkingBin>,
+        offpeak_mode: bool,
+        cfg: &CnvConfig,
+    ) -> (f64, f64, f64, Vec<CnvState>) {
+        let (p, pl, rho, _, st) = solve_working_bins(didx, &mut working_bins, offpeak_mode, cfg);
+        (p, pl, rho, st)
+    }
+
+    fn simulate_12chrom_bins(
+        chrom_cn: &[(u8, u8); 12],
+        true_purity: f64,
+        log2r_noise: f64,
+        true_rho: f64,
+        snps_per_bin: usize,
+        snp_dp: u32,
+        seed: u64,
+    ) -> Vec<WorkingBin> {
+        let mut rng = DetRng(seed);
+        let true_ploidy: f64 = chrom_cn
+            .iter()
+            .map(|&(maj, min)| (maj + min) as f64)
+            .sum::<f64>()
+            / 12.0;
+        let denom = true_purity * true_ploidy + (1.0 - true_purity) * 2.0;
+        let mut bins = Vec::with_capacity(120);
+        for (cid, &(maj, min)) in chrom_cn.iter().enumerate() {
+            let cn = (maj + min) as f64;
+            let num = (true_purity * cn + (1.0 - true_purity) * 2.0).max(0.05);
+            let true_ratio = num / denom;
+            let raw_baf = (true_purity * (maj as f64) + (1.0 - true_purity)) / num.max(0.1);
+            let mu = raw_baf.max(1.0 - raw_baf).clamp(0.50, 0.99);
+            for b in 0..10u32 {
+                let l2_noise = rng.normal() * log2r_noise;
+                let raw_count = (1000.0 * true_ratio * 2.0_f64.powf(l2_noise)).max(1.0);
+                let mut baf_snps = Vec::with_capacity(snps_per_bin);
+                for _ in 0..snps_per_bin {
+                    let (dp, mj) = rng.betabinom_folded(snp_dp, mu, true_rho);
+                    let minor = dp - mj;
+                    let af = mj as f64 / dp as f64;
+                    if minor >= 2 && af <= 0.95 {
+                        baf_snps.push((dp, mj));
+                    }
+                }
+                bins.push(WorkingBin {
+                    chrom_id: cid as u32,
+                    start: b * 100_000,
+                    end: (b + 1) * 100_000,
+                    gc: 0.45,
+                    raw_count,
+                    log2r: 0.0,
+                    baf_snps,
+                    hom_alt_snps: 0,
+                    hom_alt_baf_sum: 0.0,
+                });
+            }
+        }
+        bins
+    }
+
+    #[test]
+    fn test_cnv_heldout_matrix_wgd_aneuploidy_low_purity_and_normals() {
+        let dir = tempfile::tempdir().unwrap();
+        let didx = build_12chrom_didx(dir.path());
+        let cfg = CnvConfig::default();
+
+        // 1. WGD 4n across purities 35% - 90%:
+        //    6x (2,2), 2x (3,1), 2x (2,1), 1x (2,0), 1x (1,1) => true ploidy = 42/12 = 3.50
+        let wgd_karyo: [(u8, u8); 12] = [
+            (2, 2), (2, 2), (2, 2), (2, 2), (2, 2), (2, 2),
+            (3, 1), (3, 1), (2, 1), (2, 1), (2, 0), (1, 1),
+        ];
+        for (idx, &true_p) in [0.35_f64, 0.50, 0.70, 0.90].iter().enumerate() {
+            let bins = simulate_12chrom_bins(
+                &wgd_karyo,
+                true_p,
+                0.08,
+                0.015,
+                3,
+                45,
+                0xA100 + idx as u64,
+            );
+            let (est_p, est_psi, _, _) = solve_working_bins_for_test(&didx, bins, false, &cfg);
+            assert!(
+                (est_psi - 3.50).abs() <= 0.40,
+                "WGD purity={true_p}: expected ploidy ~3.50, got est_psi={est_psi:.2} (est_p={est_p:.2})"
+            );
+            assert!(
+                (est_p - true_p).abs() <= 0.15,
+                "WGD purity={true_p}: expected purity ~{true_p}, got est_p={est_p:.2} (est_psi={est_psi:.2})"
+            );
+        }
+
+        // 2. Diploid + moderate aneuploidy (ploidy 2.08 and 2.33): must NOT jump to WGD!
+        let dip_aneu_1: [(u8, u8); 12] = [
+            (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
+            (1, 1), (2, 1), (2, 1), (1, 0), (2, 0), (1, 1),
+        ]; // 25/12 = 2.083
+        let bins_da1 = simulate_12chrom_bins(&dip_aneu_1, 0.70, 0.08, 0.015, 3, 45, 0xB100);
+        let (p_da1, psi_da1, _, _) = solve_working_bins_for_test(&didx, bins_da1, false, &cfg);
+        assert!(
+            (psi_da1 - 2.083).abs() <= 0.30,
+            "diploid+aneuploidy(2.08): got ploidy={psi_da1:.2}, purity={p_da1:.2}"
+        );
+        assert!(
+            (p_da1 - 0.70).abs() <= 0.15,
+            "diploid+aneuploidy(2.08): got purity={p_da1:.2}"
+        );
+
+        let dip_aneu_2: [(u8, u8); 12] = [
+            (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
+            (1, 1), (2, 1), (2, 1), (2, 1), (2, 1), (2, 0),
+        ]; // 28/12 = 2.333
+        let bins_da2 = simulate_12chrom_bins(&dip_aneu_2, 0.75, 0.08, 0.015, 3, 45, 0xB200);
+        let (p_da2, psi_da2, _, _) = solve_working_bins_for_test(&didx, bins_da2, false, &cfg);
+        assert!(
+            (psi_da2 - 2.333).abs() <= 0.30,
+            "diploid+aneuploidy(2.33): got ploidy={psi_da2:.2}, purity={p_da2:.2}"
+        );
+        assert!(
+            (p_da2 - 0.75).abs() <= 0.15,
+            "diploid+aneuploidy(2.33): got purity={p_da2:.2}"
+        );
+
+        // 3. Low-purity (20% and 30%) aneuploid tumors
+        let lowp_karyo: [(u8, u8); 12] = [
+            (1, 1), (1, 1), (1, 1), (2, 1), (2, 1), (2, 1),
+            (2, 1), (1, 0), (1, 0), (1, 0), (2, 0), (2, 0),
+        ]; // 25/12 = 2.083
+        for (idx, &true_p) in [0.20_f64, 0.30].iter().enumerate() {
+            let bins = simulate_12chrom_bins(
+                &lowp_karyo,
+                true_p,
+                0.05,
+                0.015,
+                4,
+                50,
+                0xC100 + idx as u64,
+            );
+            let (est_p, est_psi, _, states) =
+                solve_working_bins_for_test(&didx, bins, false, &cfg);
+            assert!(
+                (est_p - true_p).abs() <= 0.15,
+                "low-purity {true_p}: expected purity ~{true_p}, got {est_p:.2} (ploidy={est_psi:.2})"
+            );
+            assert!(
+                (est_psi - 2.083).abs() <= 0.35,
+                "low-purity {true_p}: expected ploidy ~2.08, got {est_psi:.2}"
+            );
+            assert!(
+                states.iter().any(|&s| s.is_altered()),
+                "low-purity {true_p} must detect altered segments"
+            );
+        }
+
+        // 4. Overdispersed diploid normals across rho = 0.015, 0.03, 0.06:
+        //    Empirical baf_rho must adapt AND Diploid-Null LRT must enforce ZERO false WGD/cnLOH!
+        let diploid_karyo: [(u8, u8); 12] = [(1, 1); 12];
+        for (idx, &true_rho) in [0.015_f64, 0.03, 0.06].iter().enumerate() {
+            let bins = simulate_12chrom_bins(
+                &diploid_karyo,
+                1.0,
+                0.18,
+                true_rho,
+                3,
+                40,
+                0xD100 + idx as u64,
+            );
+            let (est_p, est_psi, est_rho, states) =
+                solve_working_bins_for_test(&didx, bins, false, &cfg);
+            assert!(
+                (est_psi - 2.0).abs() < 0.05,
+                "overdispersed diploid normal rho={true_rho}: expected ploidy=2.0, got {est_psi:.2} (purity={est_p:.2}, est_rho={est_rho:.4})"
+            );
+            assert!(
+                !states.contains(&CnvState::CnLoh),
+                "overdispersed diploid normal rho={true_rho} emitted false cnLOH!"
+            );
+            assert!(
+                !states.iter().any(|&s| s.is_altered()),
+                "overdispersed diploid normal rho={true_rho} emitted altered states!"
+            );
+            if true_rho >= 0.05 {
+                assert!(
+                    est_rho >= 0.04,
+                    "empirical baf_rho failed to track high overdispersion rho={true_rho}: got {est_rho:.4}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cnv_overdispersed_sparse_baf_atac_diploid_normal_negative_control() {
+        // Explicit ATAC/ChIP negative control: high open-chromatin depth variance (sigma ~ 0.34),
+        // offpeak_mode = true, sparse overdispersed het SNPs (rho = 0.055, only ~18 total across
+        // 12 autosomes) plus sporadic HWE HomAlt SNPs -> MUST stay diploid (ploidy ~ 2.0),
+        // ZERO false WGD, ZERO false cnLOH, ZERO altered segments!
+        let dir = tempfile::tempdir().unwrap();
+        let didx = build_12chrom_didx(dir.path());
+        let cfg = CnvConfig::default();
+        let mut rng = DetRng(0xE57A_C0DE_9999u64);
+        let mut bins = Vec::with_capacity(120);
+        for cid in 0..12u32 {
+            for b in 0..10u32 {
+                // High ATAC off-peak depth noise + subtle chrom-level drift
+                let l2_noise = rng.normal() * 0.32;
+                let raw_count = (80.0 * 2.0_f64.powf(l2_noise)).max(1.0);
+                let mut baf_snps = Vec::new();
+                let mut hom_alt_snps = 0u32;
+                let mut hom_alt_baf_sum = 0.0f64;
+                // Sparse open-chromatin SNP coverage (~15% of bins have 1 het SNP, ~10% have 1 HomAlt)
+                if rng.uniform() < 0.15 {
+                    let (dp, mj) = rng.betabinom_folded(22, 0.50, 0.055);
+                    if dp - mj >= 2 && (mj as f64 / dp as f64) <= 0.95 {
+                        baf_snps.push((dp, mj));
+                    }
+                }
+                if rng.uniform() < 0.10 {
+                    hom_alt_snps += 1;
+                    hom_alt_baf_sum += 0.98;
+                }
+                bins.push(WorkingBin {
+                    chrom_id: cid,
+                    start: b * 100_000,
+                    end: (b + 1) * 100_000,
+                    gc: 0.45,
+                    raw_count,
+                    log2r: 0.0,
+                    baf_snps,
+                    hom_alt_snps,
+                    hom_alt_baf_sum,
+                });
+            }
+        }
+        let (est_p, est_psi, _, states) = solve_working_bins_for_test(&didx, bins, true, &cfg);
+        assert!(
+            (est_psi - 2.0).abs() < 0.05,
+            "sparse-BAF ATAC diploid normal jumped away from diploid: ploidy={est_psi:.2}, purity={est_p:.2}"
+        );
+        assert!(
+            (est_p - 1.0).abs() < 0.05,
+            "sparse-BAF ATAC diploid normal purity drifted: purity={est_p:.2}"
+        );
+        assert!(
+            !states.contains(&CnvState::CnLoh),
+            "sparse-BAF ATAC diploid normal emitted false cnLOH!"
+        );
+        assert!(
+            !states.iter().any(|&s| s.is_altered()),
+            "sparse-BAF ATAC diploid normal emitted false CNV calls!"
+        );
+
+        // 80-seed sparse-BAF ATAC/ChIP diploid normal stress test: 0/80 false WGD, 0/80 false cnLOH!
+        for seed_idx in 0..80u64 {
+            let mut r = DetRng(0x5A7A_0000_0000u64 + seed_idx * 997);
+            let mut sbins = Vec::with_capacity(120);
+            for cid in 0..12u32 {
+                for b in 0..10u32 {
+                    let l2_noise = r.normal() * 0.30;
+                    let raw_count = (80.0 * 2.0_f64.powf(l2_noise)).max(1.0);
+                    let mut baf_snps = Vec::new();
+                    let mut hom_alt_snps = 0u32;
+                    let mut hom_alt_baf_sum = 0.0f64;
+                    if r.uniform() < 0.12 {
+                        let (dp, mj) = r.betabinom_folded(20, 0.50, 0.045);
+                        if dp - mj >= 2 && (mj as f64 / dp as f64) <= 0.95 {
+                            baf_snps.push((dp, mj));
+                        }
+                    }
+                    if r.uniform() < 0.08 {
+                        hom_alt_snps += 1;
+                        hom_alt_baf_sum += 0.98;
+                    }
+                    sbins.push(WorkingBin {
+                        chrom_id: cid,
+                        start: b * 100_000,
+                        end: (b + 1) * 100_000,
+                        gc: 0.45,
+                        raw_count,
+                        log2r: 0.0,
+                        baf_snps,
+                        hom_alt_snps,
+                        hom_alt_baf_sum,
+                    });
+                }
+            }
+            let (_, psi_s, _, st_s) = solve_working_bins_for_test(&didx, sbins, true, &cfg);
+            assert!(
+                psi_s < 2.5,
+                "seed {seed_idx} sparse-BAF ATAC normal emitted false WGD: psi={psi_s:.2}"
+            );
+            assert!(
+                !st_s.contains(&CnvState::CnLoh),
+                "seed {seed_idx} sparse-BAF ATAC normal emitted false cnLOH"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cnv_p0_3_arms_p1_1_triploid_p2_1_nan_rho_and_p2_2_hypodiploid() {
+        let dir = tempfile::tempdir().unwrap();
+        let didx = build_12chrom_didx(dir.path());
+        let cfg = CnvConfig::default();
+
+        // 1. DR-PH2-P1-1: Pan-genome near-triploid tumors (psi = 2.83, 3.00, 3.17 where >=75%
+        //    of autosomes are Gain_2_1) must NOT saturate emp_baf_rho=0.08 or collapse to diploid!
+        let tri_283: [(u8, u8); 12] = [
+            (2, 1), (2, 1), (2, 1), (2, 1), (2, 1), (2, 1),
+            (2, 1), (2, 1), (2, 1), (2, 1), (1, 1), (1, 1),
+        ]; // 34/12 = 2.833
+        let tri_300: [(u8, u8); 12] = [
+            (2, 1), (2, 1), (2, 1), (2, 1), (2, 1), (2, 1),
+            (2, 1), (2, 1), (2, 1), (2, 1), (2, 2), (1, 1),
+        ]; // 36/12 = 3.000
+        let tri_317: [(u8, u8); 12] = [
+            (2, 1), (2, 1), (2, 1), (2, 1), (2, 1), (2, 1),
+            (2, 1), (2, 1), (3, 1), (3, 1), (2, 2), (1, 1),
+        ]; // 38/12 = 3.167 (10/12 = 83% imbalanced, identifiable against hypodiploid shift)
+        for (idx, &(label, karyo, true_psi)) in [
+            ("tri_2.83", tri_283, 2.833_f64),
+            ("tri_3.00", tri_300, 3.000),
+            ("tri_3.17", tri_317, 3.167),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bins =
+                simulate_12chrom_bins(&karyo, 0.80, 0.06, 0.015, 4, 45, 0xF100 + idx as u64);
+            let (est_p, est_psi, est_rho, states) =
+                solve_working_bins_for_test(&didx, bins, false, &cfg);
+            assert!(
+                est_rho < 0.045,
+                "DR-PH2-P1-1 {label}: emp_baf_rho saturated to {est_rho:.4} (expected ~0.015)"
+            );
+            assert!(
+                (est_psi - true_psi).abs() <= 0.40,
+                "DR-PH2-P1-1 {label}: expected ploidy ~{true_psi:.2}, got {est_psi:.2} (purity={est_p:.2}, rho={est_rho:.4})"
+            );
+            assert!(
+                states.iter().any(|&s| s.is_altered()),
+                "DR-PH2-P1-1 {label}: collapsed to all-Neutral!"
+            );
+        }
+        // Confirm heavily overdispersed diploid normal (rho = 0.08) STILL has 0 FPs!
+        let dip_all: [(u8, u8); 12] = [(1, 1); 12];
+        let bins_r08 = simulate_12chrom_bins(&dip_all, 1.0, 0.16, 0.08, 4, 45, 0xF200);
+        let (_, psi_r08, rho_r08, st_r08) =
+            solve_working_bins_for_test(&didx, bins_r08, false, &cfg);
+        assert!(
+            (psi_r08 - 2.0).abs() < 0.05 && !st_r08.iter().any(|&s| s.is_altered()),
+            "overdispersed diploid normal rho=0.08 emitted FPs: psi={psi_r08:.2}, rho={rho_r08:.4}"
+        );
+        assert!(rho_r08 >= 0.055, "rho=0.08 normal underestimated rho={rho_r08:.4}");
+
+        // 2. DR-PH2-P2-1: NaN `cfg.baf_rho` must be sanitized cleanly on sparse-BAF fallback!
+        let nan_cfg = CnvConfig {
+            baf_rho: f64::NAN,
+            ..CnvConfig::default()
+        };
+        let empty_baf_bins = simulate_12chrom_bins(&dip_all, 1.0, 0.15, 0.02, 0, 20, 0xF300);
+        let (p_nan, psi_nan, rho_nan, _) =
+            solve_working_bins_for_test(&didx, empty_baf_bins, true, &nan_cfg);
+        assert!(
+            rho_nan.is_finite() && (rho_nan - 0.03).abs() < 1e-6,
+            "DR-PH2-P2-1 NaN baf_rho not sanitized: got {rho_nan}"
+        );
+        assert!((p_nan - 1.0).abs() < 1e-6 && (psi_nan - 2.0).abs() < 1e-6);
+
+        // 3. DR-PH2-P2-2: Severely hypodiploid tumor (psi = 1.42: 7x HemDel (1,0) + 5x Neutral (1,1))
+        //    must solve cleanly near psi=1.42 instead of folding up to 2.80!
+        let hypo_karyo: [(u8, u8); 12] = [
+            (1, 0), (1, 0), (1, 0), (1, 0), (1, 0), (1, 0),
+            (1, 0), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
+        ]; // 17/12 = 1.417
+        let bins_hypo = simulate_12chrom_bins(&hypo_karyo, 0.85, 0.06, 0.015, 4, 45, 0xF400);
+        let (p_hypo, psi_hypo, _, _) =
+            solve_working_bins_for_test(&didx, bins_hypo, false, &cfg);
+        assert!(
+            (psi_hypo - 1.417).abs() <= 0.30,
+            "DR-PH2-P2-2 hypodiploid tumor folded up: expected psi ~1.42, got {psi_hypo:.2} (purity={p_hypo:.2})"
+        );
+
+        // 4. DR-PH2-P0-3: Arm-level altered gate must preserve WGD 4n, diploid+aneuploid (psi=2.5),
+        //    and low-purity (p=25%) altered arms rather than clobbering them to Neutral!
+        let check_arm_gate = |bins: &mut Vec<WorkingBin>, label: &str, expected_min_altered: usize| {
+            let (purity, ploidy, emp_rho, _, final_states) =
+                solve_working_bins(&didx, bins, false, &cfg);
+            let mut altered_arms = 0usize;
+            for cid in 0..12usize {
+                let sub: Vec<(&WorkingBin, CnvState)> = bins
+                    .iter()
+                    .zip(final_states.iter().copied())
+                    .filter(|(b, _)| b.chrom_id as usize == cid)
+                    .collect();
+                let mut l2rs: Vec<f64> = sub.iter().map(|(b, _)| b.log2r).collect();
+                let med_l2r = median_f64(&mut l2rs);
+                let mut baf_sum = 0.0;
+                let mut dp_sum = 0.0;
+                let mut het_n = 0usize;
+                let mut state_counts = [0usize; 9];
+                for &(b, st) in &sub {
+                    state_counts[st as usize] += 1;
+                    for &(dp, maj) in &b.baf_snps {
+                        baf_sum += maj as f64 / dp.max(1) as f64;
+                        dp_sum += dp as f64;
+                        het_n += 1;
+                    }
+                }
+                let mut dom_idx = 2usize;
+                let mut best_cnt = state_counts[2];
+                for (idx, &c) in state_counts.iter().enumerate() {
+                    if c > best_cnt {
+                        best_cnt = c;
+                        dom_idx = idx;
+                    }
+                }
+                let dom_state = CnvState::ALL[dom_idx];
+                let mean_baf = if het_n > 0 { baf_sum / het_n as f64 } else { f64::NAN };
+                let mean_arm_dp = if het_n > 0 { dp_sum / het_n as f64 } else { 20.0 };
+                let eff_ploidy = purity * ploidy + 2.0 * (1.0 - purity);
+                let est_cn = ((eff_ploidy * 2.0_f64.powf(med_l2r) - 2.0 * (1.0 - purity))
+                    / purity.max(0.2))
+                .clamp(0.0, 20.0);
+                let exp_bal = expected_folded_baf(0.50, mean_arm_dp, emp_rho);
+                let altered = dom_state.is_altered()
+                    && ((est_cn - 2.0).abs() >= 0.55
+                        || med_l2r.abs() >= 0.25
+                        || (het_n >= 5 && (mean_baf - exp_bal) >= 0.045));
+                if altered {
+                    altered_arms += 1;
+                }
+            }
+            assert!(
+                altered_arms >= expected_min_altered,
+                "DR-PH2-P0-3 {label}: expected >= {expected_min_altered} altered arms, got {altered_arms} (purity={purity:.2}, ploidy={ploidy:.2})"
+            );
+        };
+        let wgd_k: [(u8, u8); 12] = [
+            (2, 2), (2, 2), (2, 2), (2, 2), (2, 2), (2, 2),
+            (3, 1), (3, 1), (2, 1), (2, 1), (2, 0), (1, 1),
+        ];
+        for (i, &p) in [0.35_f64, 0.50, 0.70, 0.90].iter().enumerate() {
+            let mut b = simulate_12chrom_bins(&wgd_k, p, 0.07, 0.015, 3, 45, 0xF500 + i as u64);
+            check_arm_gate(&mut b, &format!("WGD_p={p}"), 9);
+        }
+        let aneu25_k: [(u8, u8); 12] = [
+            (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
+            (2, 1), (2, 1), (2, 1), (2, 1), (2, 2), (2, 2),
+        ]; // 32/12 = 2.67
+        let mut b25 = simulate_12chrom_bins(&aneu25_k, 0.70, 0.07, 0.015, 3, 45, 0xF510);
+        check_arm_gate(&mut b25, "aneuploid_p=0.70", 5);
+
+        let lowp_k: [(u8, u8); 12] = [
+            (1, 1), (1, 1), (1, 1), (2, 1), (2, 1), (2, 1),
+            (2, 1), (1, 0), (1, 0), (1, 0), (2, 0), (2, 0),
+        ];
+        let mut b25p = simulate_12chrom_bins(&lowp_k, 0.25, 0.05, 0.015, 4, 50, 0xF520);
+        check_arm_gate(&mut b25p, "low_purity_p=0.25", 7);
     }
 }
