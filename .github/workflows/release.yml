@@ -135,14 +135,14 @@ jobs:
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           cd artifacts
-          : > merged.sha256
-          if gh release download "${TAG}" -R "${{ github.repository }}" -p SHA256SUMS.txt -O existing_sha256.txt 2>/dev/null; then
-            grep -v 'unknown-linux-gnu\.tar\.gz$' existing_sha256.txt >> merged.sha256 || true
-            rm -f existing_sha256.txt
+          : > merged.tmp
+          if gh release download "${TAG}" -R "${{ github.repository }}" -p SHA256SUMS.txt -O existing_sha256.tmp 2>/dev/null; then
+            grep -v 'unknown-linux-gnu\.tar\.gz$' existing_sha256.tmp >> merged.tmp || true
+            rm -f existing_sha256.tmp
           fi
-          cat *.sha256 >> merged.sha256
-          LC_ALL=C sort -u merged.sha256 > SHA256SUMS.txt
-          rm -f *.sha256 merged.sha256
+          cat *.tar.gz.sha256 >> merged.tmp
+          LC_ALL=C sort -u merged.tmp > SHA256SUMS.txt
+          rm -f *.tar.gz.sha256 merged.tmp
           cat SHA256SUMS.txt
 
       - name: Publish release assets
