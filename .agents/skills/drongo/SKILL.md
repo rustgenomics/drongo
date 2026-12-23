@@ -19,7 +19,7 @@ description: >-
 
 # Drongo Zero-BAM Chromatin & 3D-Genome Workflow
 
-**Drongo** (`v0.4.1`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+**Drongo** (`v0.5.0`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 ## Scope & Tool Selection
 
@@ -135,6 +135,15 @@ drongo profile -t 16 \
   -1 hic_R1.fastq.gz -2 hic_R2.fastq.gz \
   -o results/HIC_SAMPLE
 
+# 3b. Single-end Ultima Genomics intact Hi-C / Micro-C (homopolymer-aware Gotoh + junction-anchored SE dedup)
+drongo profile -t 16 \
+  -x grch38.didx \
+  --assay microc \
+  --platform ultima \
+  --se-pair-pos junction \
+  -1 ENCFF236LBE.fastq.gz,ENCFF308IOH.fastq.gz,ENCFF106PVL.fastq.gz \
+  -o results/A673_ULTIMA_MICROC
+
 # 4. Disable built-in forensic QC when only alignments/tracks are needed
 drongo profile -t 16 -x grch38.didx --no-qc -1 r1.fq.gz -2 r2.fq.gz -o results/FAST_ONLY
 
@@ -150,7 +159,8 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progres
 - **UMI & trimming:** `--umi-mode none|colon|underscore|tag|auto` (default `none`), `--no-dedup`, `--no-adapter-trim`, `--keep-chrm`.
 - **Tracks & spike-ins:** `--emit-bedgraph`, `--emit-bigwig`, `--signal-mode fragment|cutsite`, `--track-norm cpm|spikein|raw|auto`, `--spikein-species auto|none|ecoli|yeast|dm6`, `--min-spikein-reads 500`.
 - **Peaks & module toggles:** `--peaks <bed[.gz]>`, `--fp-min-dp 3`, `--no-fragments`, `--no-str`, `--no-cnv`, `--no-variants`, `--no-wasp`.
-- **3D Hi-C options:** `--walks-policy 5unique|5any|all|mask`, `--hic-dedup-wobble 3`, `--emit-allele-pairs` (requires `-d`), `--max-hic-mem-mb 2048`, `--no-pairs`.
+- **Sequencing platform preset:** `--platform illumina|ultima` (default `illumina`; aliases `ug100`/`ug`/`solaris`). `--platform ultima` sets `gap_open=-4`, enables clipped Gotoh homopolymer bridging, disables Wave-0 adapter/poly-G trimming and 18-locus STRs by default, and tightens homopolymer indel filtering while preserving SNV, WASP, CNV, sex, and DepMap auth sensitivity.
+- **3D Hi-C options:** supports both paired-end (`-1`/`-2`/`--interleaved`) and single-end chimeric (`-1` only) inputs; `--walks-policy 5unique|5any|all|mask`, `--se-pair-pos junction|outer` (default `junction` for SE variable-length dedup), `--hic-dedup-wobble 3`, `--emit-allele-pairs` (requires `-d`), `--max-hic-mem-mb 2048`, `--no-pairs`.
 
 ## 4. Cross-Assay Cohort QC, STR Pooling & Paired Compare
 

@@ -28,6 +28,9 @@ pub struct AlignConfig {
     pub max_candidates_per_mate: usize,
     pub min_read_len: usize,
     pub enable_mate_rescue: bool,
+    /// When `true` (e.g., `--platform ultima`), never skip banded Gotoh on clipped ungapped hits
+    /// so internal homopolymer indels are bridged instead of splitting a segment in two.
+    pub require_gotoh_on_clips: bool,
 }
 
 impl Default for AlignConfig {
@@ -46,6 +49,7 @@ impl Default for AlignConfig {
             max_candidates_per_mate: 16,
             min_read_len: 25,
             enable_mate_rescue: true,
+            require_gotoh_on_clips: false,
         }
     }
 }

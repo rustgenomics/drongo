@@ -41,8 +41,8 @@ use drongo_align::{
     paired_fragment_key, probe_adapter_profile_paired, probe_adapter_profile_single,
     single_fragment_key, AlignConfig, AlignScratch, AssayPreset, CircularDiscordantPair,
     DedupDecision, FastqReader, FragmentDeduper, LibraryComplexity, PairedAlignOutcome,
-    PairedFastqReader, PairedQualChunk, QualFastqChunk, SingleAlignOutcome, Tn5ShiftMode, UmiMode,
-    UniqueFragment, WalksPolicy, DEFAULT_CHUNK_SIZE,
+    PairedFastqReader, PairedQualChunk, QualFastqChunk, SePairPosMode, SequencingPlatform,
+    SingleAlignOutcome, Tn5ShiftMode, UmiMode, UniqueFragment, WalksPolicy, DEFAULT_CHUNK_SIZE,
 };
 use drongo_index::MmapDidx;
 use rayon::prelude::*;
@@ -60,6 +60,9 @@ pub struct ProfileConfig {
     pub out_prefix: PathBuf,
     pub sample_name: String,
     pub assay: AssayPreset,
+    /// Sequencing chemistry preset (`Illumina` default; `Ultima` adjusts homopolymer gap/Gotoh,
+    /// skips NovaSeq poly-G trimming, filters homopolymer indels, and disables STRs by default).
+    pub platform: SequencingPlatform,
     pub tn5_mode: Tn5ShiftMode,
     pub umi_mode: UmiMode,
     pub enable_dedup: bool,
@@ -85,6 +88,8 @@ pub struct ProfileConfig {
     pub peaks_bed: Option<PathBuf>,
     /// 3D Hi-C / Micro-C / HiChIP walk resolution policy (`5unique`, `5any`, `all`, `mask`).
     pub walks_policy: WalksPolicy,
+    /// Single-end chimeric 3D coordinate mode (`junction` (default) or `outer`).
+    pub se_pair_pos: SePairPosMode,
     /// 3D 2D-coordinate PCR/optical dedup wobble tolerance in bp (default `3`).
     pub hic_dedup_wobble: u32,
     /// Emit 4DN BGZF `.pairs.gz` in 3D conformation modes (default `true` for `hic`/`microc`/`hichip`).
@@ -116,6 +121,7 @@ impl ProfileConfig {
             out_prefix,
             sample_name,
             assay,
+            platform: SequencingPlatform::Illumina,
             tn5_mode: Tn5ShiftMode::for_assay(assay),
             umi_mode: UmiMode::None,
             enable_dedup: true,
@@ -142,11 +148,25 @@ impl ProfileConfig {
             enable_wasp: true,
             peaks_bed: None,
             walks_policy: WalksPolicy::FiveUnique,
+            se_pair_pos: SePairPosMode::Junction,
             hic_dedup_wobble: 3,
             emit_pairs: is_3d,
             emit_allele_pairs: false,
             max_hic_mem_mb: 2048,
             align,
+        }
+    }
+
+    /// Apply sequencing-platform defaults (`Ultima` skips Illumina/NovaSeq poly-G trimming,
+    /// lowers `gap_open` to `-4`, enforces Gotoh on clipped hits to bridge homopolymer indels,
+    /// and disables homopolymer-sensitive 18-locus STR calling by default).
+    pub fn apply_platform(&mut self, platform: SequencingPlatform) {
+        self.platform = platform;
+        if platform == SequencingPlatform::Ultima {
+            self.enable_adapter_trim = false;
+            self.align.gap_open = -4;
+            self.align.require_gotoh_on_clips = true;
+            self.emit_str = false;
         }
     }
 }
@@ -1586,7 +1606,7 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
             &nuclear_frags,
             active_windows,
             window_label,
-            &VariantCallConfig::default(),
+            &VariantCallConfig::for_platform(cfg.platform),
         );
         write_variant_outputs(&cfg.out_prefix, &cfg.sample_name, didx, &calls)?;
         calls

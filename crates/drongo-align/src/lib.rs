@@ -22,9 +22,10 @@ pub use dedup::{
 };
 pub use gotoh::{compute_mapq, AlignConfig, CigarOp, GotohScratch};
 pub use hic::{
-    align_hic_mate, align_hic_pair, is_linear_fr_bridge, resolve_hic_walk, HicAlignScratch,
-    HicPairOutcome, HicSegment, PairType, ResolvedHicContact, WalksPolicy,
-    DEFAULT_HIC_MAX_INTER_ALIGN_GAP, DEFAULT_HIC_MAX_MOLECULE_SIZE,
+    align_hic_mate, align_hic_pair, align_hic_single, is_linear_fr_bridge,
+    resolve_hic_single_walk, resolve_hic_walk, HicAlignScratch, HicPairOutcome, HicSegment,
+    PairType, ResolvedHicContact, SePairPosMode, WalksPolicy, DEFAULT_HIC_MAX_INTER_ALIGN_GAP,
+    DEFAULT_HIC_MAX_MOLECULE_SIZE,
 };
 pub use io::{FastqReader, PairedFastqReader, PairedQualChunk, QualFastqChunk, DEFAULT_CHUNK_SIZE};
 pub use mapper::{
@@ -67,6 +68,33 @@ impl AlignError {
         Self::IoPath {
             path: path.into(),
             source,
+        }
+    }
+}
+
+/// Sequencing chemistry / platform preset orthogonal to `--assay`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum SequencingPlatform {
+    #[default]
+    Illumina,
+    /// Ultima Genomics UG 100 / Solaris flow-based sequencing (single-end variable-length reads,
+    /// low substitution error, homopolymer-length indel error profile).
+    Ultima,
+}
+
+impl SequencingPlatform {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "illumina" | "novaseq" | "nextseq" | "miseq" | "hiseq" => Some(Self::Illumina),
+            "ultima" | "ug100" | "ug" | "solaris" => Some(Self::Ultima),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Illumina => "illumina",
+            Self::Ultima => "ultima",
         }
     }
 }

@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
-use drongo_align::{AssayPreset, Tn5ShiftMode, UmiMode, WalksPolicy};
+use drongo_align::{AssayPreset, SePairPosMode, SequencingPlatform, Tn5ShiftMode, UmiMode, WalksPolicy};
 use drongo_core::{
     bind_ann_to_didx, build_gann_from_files, drongo_build_gann_config, run_cohort_qc, run_compare,
     run_fastq_qc, run_profile, run_str_merge, BuildGannConfig, CohortQcConfig, CompareConfig,
@@ -102,6 +102,9 @@ enum Commands {
         /// Assay preset (`atac`, `cutrun`, `cuttag`, `chip`, `input`, `igg`, `wgs`, `hic`, `microc`, `hichip`; default `atac`).
         #[arg(long = "assay", default_value = "atac")]
         assay: String,
+        /// Sequencing chemistry preset (`illumina` (default) or `ultima`/`ug100`). `--platform ultima` enables homopolymer-aware Gotoh alignment (`gap_open=-4`, clipped Gotoh bridging), disables Wave-0 adapter/poly-G trimming and 18-locus STRs, and tightens homopolymer indel filtering.
+        #[arg(long = "platform", default_value = "illumina")]
+        platform: String,
         /// Override Tn5 shift mode (`classical`, `symmetric`, `none`; defaults from `--assay`).
         #[arg(long = "tn5-shift")]
         tn5_shift: Option<String>,
@@ -174,6 +177,9 @@ enum Commands {
         /// 3D Hi-C / Micro-C / HiChIP walk policy (`5unique`, `5any`, `all`, `mask`; default `5unique`).
         #[arg(long = "walks-policy", default_value = "5unique")]
         walks_policy: String,
+        /// Single-end chimeric 3D pair coordinate mode (`junction` (default) or `outer`, matching `pairtools parse2 --single-end --report-position`).
+        #[arg(long = "se-pair-pos", default_value = "junction")]
+        se_pair_pos: String,
         /// 3D 2D-coordinate PCR/optical dedup wobble tolerance in bp (default `3`).
         #[arg(long = "hic-dedup-wobble", default_value_t = 3)]
         hic_dedup_wobble: u32,
@@ -447,6 +453,7 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
             out,
             sample_name,
             assay,
+            platform,
             tn5_shift,
             peaks,
             min_mapq,
@@ -471,6 +478,7 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
             no_variants,
             no_wasp,
             walks_policy,
+            se_pair_pos,
             hic_dedup_wobble,
             emit_allele_pairs,
             max_hic_mem_mb,
@@ -482,9 +490,19 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
                     "invalid --assay '{assay}' (expected atac|cutrun|cuttag|chip|input|igg|wgs|hic|microc|hichip)"
                 ))
             })?;
+            let seq_platform = SequencingPlatform::parse(&platform).ok_or_else(|| {
+                DrongoError::InvalidParam(format!(
+                    "invalid --platform '{platform}' (expected illumina|ultima)"
+                ))
+            })?;
             let walks = WalksPolicy::parse(&walks_policy).ok_or_else(|| {
                 DrongoError::InvalidParam(format!(
                     "invalid --walks-policy '{walks_policy}' (expected 5unique|5any|all|mask)"
+                ))
+            })?;
+            let se_pos = SePairPosMode::parse(&se_pair_pos).ok_or_else(|| {
+                DrongoError::InvalidParam(format!(
+                    "invalid --se-pair-pos '{se_pair_pos}' (expected junction|outer)"
                 ))
             })?;
             let tn5_mode = match tn5_shift {
@@ -516,6 +534,13 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
 
             let didx = MmapDidx::open(&index)?;
             let mut cfg = ProfileConfig::for_assay(r1, r2, out, assay_preset);
+            cfg.apply_platform(seq_platform);
+            if seq_platform == SequencingPlatform::Ultima {
+                eprintln!(
+                    "[drongo profile] --platform ultima active: homopolymer-aware Gotoh (gap_open=-4, clipped Gotoh ON), Wave-0 adapter/poly-G trim OFF, 18-locus STRs OFF, homopolymer indel guard tightened (SE 3D pos={}).",
+                    se_pos.as_str()
+                );
+            }
             if let Some(sn) = sample_name.filter(|s| !s.trim().is_empty()) {
                 cfg.sample_name = sn;
             }
@@ -523,7 +548,9 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
             cfg.tn5_mode = tn5_mode;
             cfg.umi_mode = umi;
             cfg.enable_dedup = !no_dedup;
-            cfg.enable_adapter_trim = !no_adapter_trim;
+            if no_adapter_trim {
+                cfg.enable_adapter_trim = false;
+            }
             cfg.keep_chrm = keep_chrm;
             if let Some(mq) = min_mapq {
                 cfg.min_mapq = mq;
@@ -548,12 +575,15 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
             cfg.ann_db = db;
             cfg.enable_builtin_qc = !no_qc;
             cfg.fp_min_dp = fp_min_dp;
-            cfg.emit_str = !no_str;
+            if no_str {
+                cfg.emit_str = false;
+            }
             cfg.emit_cnv = !no_cnv;
             cfg.emit_variants = !no_variants;
             cfg.enable_wasp = !no_wasp;
             cfg.peaks_bed = peaks;
             cfg.walks_policy = walks;
+            cfg.se_pair_pos = se_pos;
             cfg.hic_dedup_wobble = hic_dedup_wobble;
             cfg.emit_allele_pairs = emit_allele_pairs;
             cfg.max_hic_mem_mb = max_hic_mem_mb.max(64);

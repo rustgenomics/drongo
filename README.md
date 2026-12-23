@@ -16,7 +16,7 @@ Drongo processes ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, Micro-C, HiChIP, an
 
 ## Overview
 
-Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.4.1** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **11–25× less dirty RAM** than `chromap`:
+Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.5.0** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **6–13× less dirty RAM** than `chromap` (even while emitting live BigWig tracks):
 
 - **Analysis-ready outputs:** coordinate-sorted BGZF `.fragments.bed.gz`, 4DN `.pairs.gz`, and optional CPM- or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks.
 - **Peak-caller-free `Signal_QC_Status`:** automatic assay-aware enrichment and background QC (`Top500_SNR`, CNV-/amplicon-detrended `Detrended_JSD`, ChIP-only `ChIP_NSC`/`ChIP_RSC`, and `Top500_Promoter_Frac` open-chromatin leakage check) with declared `--assay input`/`igg` controls marked `Control_Exempt`, optional `--fail-on-bad-qc` CI gating (exit code `2` after writing all outputs), and paired Target-vs-IgG/Input equivalence in `drongo compare`.
@@ -32,23 +32,48 @@ Drongo does not replace dedicated peak callers (`lanceotron-rs`, `MACS3`, `SEACR
 
 ### 1. Full-Depth 4-Assay Public K562 Validation (145.4M Read Pairs)
 
-Drongo runs the full zero-BAM profiling stack (`-d` companion DB: fragments/pairs, dedup, ENCODE/4DN QC, DepMap auth, sex, spike-in/microbial/vector screen, CNV/ecDNA, variants, WASP, STRs) against `chromap` (`-t 16`, BED/pairs only; `--trim-adapters -q 20` on CUT&RUN, `--trim-adapters` on ChIP-seq):
+**Drongo v0.5.0** runs the full zero-BAM profiling stack (`-d grch38_v045.gann` + `--emit-bigwig` on all 4 1D assays: fragments/pairs, BigWig tracks, dedup, ENCODE/4DN + `Signal_QC_Status`, 8,000-SNP DepMap auth, sex, spike-in/microbial/vector screen, 9-state CNV/ecDNA, variants, WASP, STRs) against `chromap` (`-t 16`, BED/pairs only; `--trim-adapters -q 20` on CUT&RUN, `--trim-adapters` on ChIP-seq):
 
-| Assay & Public SRR | Depth | Drongo Wall | `chromap` Wall | Speedup | Drongo Dirty RAM | `chromap` Dirty RAM | `chr1` Exact / Hi-C `r` | `lanceotron-rs` Peaks (`≥ 0.5`) | Peak Overlap (bp Jaccard) | Auth (`K-562`) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **CUT&RUN H3K4me3** (`SRR38445670`) | 13.27M × 50 bp | **6.36 s** | 17.58 s | **2.76×** | **1.13 GiB** | 18.5 GiB | **98.3% / 98.8%** | 11,925 / 12,079 | **93.7% / 95.4%** (`0.900`) | `LOD=14.4` |
-| **CUT&RUN CTCF** (`SRR38445663`) | 6.43M × 51 bp | **4.10 s** | 12.21 s | **2.98×** | **0.74 GiB** | 18.3 GiB | **97.9% / 97.6%** | 17,789 / 17,780 | **94.2% / 94.2%** (`0.881`) | `LOD=16.1` |
-| **ChIP-seq CTCF** (`SRR36947330`) | 18.21M × 100 bp | **28.32 s** | 60.51 s | **2.14×** | **1.23 GiB** | 19.4 GiB | **97.6%** (±10 bp **99.1%**) | 23,103 / 23,142 | **96.2% / 96.3%** (`0.856`) | `LOD=26.0` |
-| **Full ATAC-seq** (`SRR41301417`) | 66.78M × 151 bp | **101.33 s** | 131.83 s | **1.30×** | **1.84 GiB** | 21.4 GiB | **99.4%** (±10 bp **99.6%**) | 38,161 / 37,984 | **95.7% / 94.9%** (`0.881`) | `LOD=24.2` |
-| **In Situ Hi-C** (`SRR1658695`, Rao MboI) | 40.70M × 101 bp | **118.38 s** | 153.83 s¹ | **1.30×** | **1.72 GiB** | 19.6 GiB | **`r = 0.99941`** (100 kb cis) | `34.54M` deduped vs `32.22M` raw | `BCR-ABL1`: `12,009` vs `12,065` | `LOD=29.9` |
+| Assay & Public SRR | Depth | Drongo `v0.5.0` Wall² | `chromap` Wall | Speedup | Drongo Dirty RAM² | `chromap` Dirty RAM | `chr1` Exact / Hi-C `r`³ | `lanceotron-rs` Peaks (`≥ 0.5`) | Peak Overlap (bp Jaccard)³ | `Signal_QC_Status` (`SNR`) | Auth (`K-562`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| **CUT&RUN H3K4me3** (`SRR38445670`) | 13.27M × 50 bp | **7.41 s** | 17.58 s | **2.37×** | **1.69 GiB** | 18.5 GiB | **98.3% / 98.8%** | 11,430 / 12,079 | **93.7% / 95.4%** (`0.900`) | **`PASS`** (`108.1`) | `LOD=81.8` |
+| **CUT&RUN CTCF** (`SRR38445663`) | 6.43M × 51 bp | **5.90 s** | 12.21 s | **2.07×** | **1.67 GiB** | 18.3 GiB | **97.9% / 97.6%** | 16,240 / 17,780 | **94.2% / 94.2%** (`0.881`) | **`PASS`** (`59.5`) | `LOD=91.6` |
+| **ChIP-seq CTCF** (`SRR36947330`) | 18.21M × 100 bp | **26.68 s** | 60.51 s | **2.27×** | **2.82 GiB** | 19.4 GiB | **97.6%** (±10 bp **99.1%**) | 22,548 / 23,142 | **96.2% / 96.3%** (`0.856`) | **`PASS`** (`51.4`) | `LOD=190.7` |
+| **Full ATAC-seq** (`SRR41301417`) | 66.78M × 151 bp | **81.63 s** | 131.83 s | **1.61×** | **3.72 GiB** | 21.4 GiB | **99.4%** (±10 bp **99.6%**) | 35,443 / 37,984 | **95.7% / 94.9%** (`0.881`) | **`PASS`** (`163.4`) | `LOD=513.7` |
+| **In Situ Hi-C** (`SRR1658695`, Rao MboI) | 40.70M × 101 bp | **78.21 s** | 153.83 s¹ | **1.97×** | **1.47 GiB** | 19.6 GiB | **`r = 0.99941`** (100 kb cis) | `32.92M` deduped vs `32.22M` raw | `BCR-ABL1`: `11,568` vs `12,065` | `Not_Applicable` | `LOD=1,070.0` |
 
 *¹ `chromap --preset hic` writes uncompressed `.pairs` without PCR deduplication; Drongo writes sorted BGZF `.pairs.gz` with 2-pass `±3 bp` wobble dedup matching `pairtools dedup --max-mismatch 3`.*
+*² Drongo `v0.5.0` timings are full end-to-end `/usr/bin/time -l` wall clock (`real`) and peak physical footprint (`dirty RAM`) with `-d grch38_v045.gann` (8,000-SNP × 1,069-line panel) and `--emit-bigwig` enabled on all four 1D assays (`+0.5–1.9 GiB` in-memory BigWig track buffers); Hi-C runs without `--emit-bigwig` (**`1.47 GiB`** dirty RAM, **`13.3×`** below `chromap`). Stricter `v0.4.0+` paralog/repeat disjoint-minimizer MAPQ guards filter ambiguous repeat-mapping reads (`32.92M` clean deduped Hi-C contacts, `65.1%` cis).*
+*³ `chromap` baselines and paired `chr1` exact / Hi-C `r` / Peak Overlap columns are preserved from the matched `chromap` run on the same SRRs.*
 
 ### 2. Validation Highlights
-- **K562 3D & CNV Hallmarks (`SRR1658695`):** #1 translocation = **`chr9:130–132 Mb (ABL1)` ↔ `chr22:22–24 Mb (BCR)`** (`52.5×` fold, `28.5×` local fold), plus `t(9;13;22)` (`34.7×` / `24.3×`), **`ABL1` `ecDNA_TransHub`** (`Est_CN = 17.65×`, `monoallelic_BAF = 0.885`, `trans_Z = 17.90`), and 9p21 **`CDKN2A` `Focal_HomDel`** (`4.4 Mb`, `Est_CN = 0.01`, `Log2R = −8.49`).
-- **Spike-In & Vector Detection:** recovered the real *Drosophila melanogaster* spike-in in `SRR41301417` (`69,225` unique reads) and CRISPR/lentiviral cassettes in `SRR36947330` (`SpCas9_core`, `PuroR_pac`, `G418R_neo`, `EGFP`, `mCherry`, `WPRE`, `84–99%` breadth), with 0 false hits on unmodified Rao 2014 Hi-C.
+- **K562 3D & CNV Hallmarks (`SRR1658695`):** #1 translocation = **`chr9:130–132 Mb (ABL1)` ↔ `chr22:22–24 Mb (BCR)`** (`52.5×` fold, `28.9×` local fold, `11,568` deduped contacts), plus `t(9;13;22)` (`34.4×` / `24.6×`), **`ABL1` `ecDNA_TransHub`** (`Est_CN = 28.5×`, `monoallelic_BAF = 0.884`, `trans_Z = 17.90`), and 9p21 **`CDKN2A` `Focal_HomDel`** (`4.4 Mb`, `Est_CN = 0.00`, `Log2R = −8.52`).
+- **Spike-In & Vector Detection:** recovered the real *Drosophila melanogaster* spike-in in `SRR41301417` (`69,040` unique reads) and CRISPR/lentiviral cassettes in `SRR36947330` (`SpCas9_core`, `G418R_neo`, `PuroR_pac`, `EGFP`, `mCherry`, `WPRE`, `83.6–98.9%` breadth), with 0 false hits on unmodified Rao 2014 Hi-C.
 - **Micro-Benchmarks & Index Integrity:** `EV_N_2_2M` ATAC (`-t 16`) runs in **`2.39 s`** default (`837k` PE pairs/sec, `4.8×` faster than `chromap`'s `11.47 s`, `336 MB` dirty RAM, `−51.5%` retired instructions vs v0.1.0). `inspect-index --verify-crc` validates all 15 sections of the 4.55 GB GRCh38 `.didx` in **`0.16 s`** warm via parallel CRC32.
-- **Bitwise Determinism (`-t 1 == -t 8 == -t 16`):** 100% SHA-256 identical across all linear (13/13) and Hi-C (15/15) outputs, including the unified `.qc.tsv`.
+- **Bitwise Determinism (`-t 1 == -t 8 == -t 16`):** 100% SHA-256 identical across all linear (13/13) and Hi-C (15/15) outputs, including the unified 40-column `.qc.tsv`.
+- **9-State CNV & Sparse-BAF Fallback (`v0.5.0`):** Per-grid-point `(purity, ploidy)` state re-optimization recovers WGD `4n` (`30%–95%` purity), near-triploid (`psi = 2.8–3.2`), hypodiploid (`psi = 1.4`), and low-purity (`25%`) arms cleanly while recording **`0 / 80` false WGD and `0 / 80` false cnLOH** across overdispersed sparse-BAF ATAC/ChIP diploid normals (`σ = 0.25–0.45`, `ρ = 0.03–0.08`).
+- **Single-End Ultima Genomics Intact Hi-C / Micro-C (`--platform ultima`):** Validated live on ENCODE `ENCSR455KLX` (`ENCFF308IOH.fastq.gz`, A673 Ultima single-end intact Hi-C) — processes 500k reads in **`5.59 s`** (`208k` reads/sec steady-state at `-t 8` on 247 bp reads), authenticating **`A-673` (`LOD = 38.5`, `98.8%` concordance) & `XX` sex** out of the box with **`76.5%` `cis` (`41.8%` `≥ 20 kb`)**, `1.6%` multi-way walks (`--walks-policy all`), and bit-exact `-t 1 == -t 8` `.pairs.gz` determinism.
+
+### 3. ENCODE `Signal_QC_Status` Calibration Panel (`v0.5.0`, GRCh38, `-t 8`)
+
+Reproducible via [`scripts/calibrate_signal_qc_encode.sh`](scripts/calibrate_signal_qc_encode.sh) (`MAX_READS=3000000` fast mode, `1.2–4.6 s`/library; **10/10 exact classifications**):
+
+| Sample (ENCODE / Local) | Assay | ENCODE Status | Reads | FRiP | TSS_Enrich | `Top500_SNR` | `Detrended_JSD` | `ChIP_NSC` / `RSC` | `Promoter_Frac` | **`Signal_QC_Status`** | Wall (`-t 8`) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `GM12878_ATAC` (`ENCSR095QNB`) | `atac` | `released` (PASS) | 3.0M PE | 0.4608 | 25.56 | **42.54** | 0.2404 | `NA` | 0.986 | **`PASS`** | 3.24 s |
+| `EV_N_2_2M_ATAC` (local Ewing) | `atac` | Local PASS | 2.0M PE | 0.0505 | 10.04 | **8.74** | 0.0416 | `NA` | 0.796 | **`PASS`** | 2.84 s |
+| `K562_CTCF_ChIP` (`ENCSR000EGM`) | `chip` | `released` (PASS) | 3.0M SE | 0.1947 | 3.88 | **27.66** | 0.1874 | 63.20 / 1.86 | 0.346 | **`PASS`** | 1.20 s |
+| `K562_H3K4me3` (`ENCSR000AKU`) | `chip` | `released` (PASS) | 3.0M SE | 0.0646 | 4.67 | **12.93** | 0.1146 | 2.31 / 1.20 | 0.984 | **`PASS`** | 1.39 s |
+| `K562_H3K27me3` (`ENCSR000AKQ`) | `chip` | `released` (PASS broad) | 3.0M SE | 0.0006 | 1.44 | **2.95** | 0.0000 | 3.20 / 2.74 | 0.308 | **`PASS`** | 1.31 s |
+| `K562_Input_Flat` (`ENCSR000AKY`) | `chip` | Input control\* | 3.0M SE | 0.0003 | 1.16 | 2.22 | 0.0000 | 1.38 / 0.66 | 0.292 | **`FAIL_FLAT_BACKGROUND`** | 1.42 s |
+| `MCF7_Input_Aneuploid` (`ENCSR712GVO`) | `chip` | Aneuploid cancer Input\* | 3.0M PE | 0.0015 | 1.53 | 2.18 | 0.0000 | 1.36 / 1.53 | 0.288 | **`FAIL_FLAT_BACKGROUND`** | 4.27 s |
+| `Tcell_ATAC_LowTSS` (`ENCSR032MEH`) | `atac` | `NOT_COMPLIANT` | 3.0M PE | 0.0013 | 1.31 | 2.21 | 0.0000 | `NA` | 0.278 | **`FAIL_FLAT_BACKGROUND`** | 4.19 s |
+| `K562_NR4A1_LowConc` (`ENCSR000DJW`) | `chip` | `NOT_COMPLIANT` (`NSC=1.03`) | 3.0M SE | 0.0006 | 1.05 | 2.25 | 0.0761 | 2.00 / 0.91 | 0.166 | **`FAIL_FLAT_BACKGROUND`** | 1.39 s |
+| `WTC11_GRHL2_Btl` (`ENCSR744RAS`) | `chip` | `NOT_COMPLIANT` (bottleneck) | 3.0M PE | 0.0009 | 1.13 | 2.18 | 0.0000 | 3.03 / 3.36 | 0.148 | **`FAIL_FLAT_BACKGROUND`** | 4.56 s |
+
+*\*Run with `--assay chip` above to verify negative-control detection; passing `--assay input` or `--assay igg` marks declared controls **`Control_Exempt`** (exit `0` even with `--fail-on-bad-qc`).*
+
+- **Paired `drongo compare` IgG-equivalence gate (matched K562):** `K562_CTCF` vs. `K562_Input` → `Top500_Log2FC_vs_IgG = +4.32` (**`PASS`**); `K562_H3K4me3` vs. `K562_Input` → `+3.61` (**`PASS`**); independent `K562_Input_A` vs. `K562_Input_B` → `+0.49` (**`FAIL_IGG_EQUIVALENT`**).
 
 ---
 
@@ -56,12 +81,14 @@ Drongo runs the full zero-BAM profiling stack (`-d` companion DB: fragments/pair
 
 1. **Whole-Genome Index & Chromatin Mapper (`index`, `inspect-index`, `profile`)**
    - Memory-mapped `.didx v1` index (`~4.5 GB` for GRCh38) storing minimizers, 2-bit genome, GTF TSSs, blacklist, 25 kb / 100 kb CNV+mappability bins, 18 STR anchors, regulatory hotspots, and optional co-indexed spike-in genomes.
-   - Assay presets (`atac`, `cutrun`, `cuttag`, `chip`, `input`, `igg`, `wgs`, `hic`, `microc`, `hichip`) with automatic Wave-0 adapter/poly-G/dovetail trimming, anchored mate alignment, banded Gotoh DP, and `+4/−5` Tn5 shift applied only on export.
-   - Peak-caller-free `Signal_QC_Status` (`PASS`, `WARN_LOW_ENRICHMENT`, `WARN_SUSPECT_ATAC_LEAKAGE`, `FAIL_FLAT_BACKGROUND`, `Control_Exempt`, `Not_Applicable`) computed in `< 50 ms` with four calibration guardrails: blacklist/alpha-satellite/multi-start filtering (`Top500_SNR`), 125 kb sliding-median CNV-/amplicon-detrended `Detrended_JSD`, ChIP-only `ChIP_NSC`/`ChIP_RSC`, and `Top500_Promoter_Frac` open-chromatin leakage checks. Reproducible ENCODE calibration panel in [`scripts/calibrate_signal_qc_encode.sh`](scripts/calibrate_signal_qc_encode.sh) (`MAX_READS=3000000` fast mode by default; `MAX_READS=0` for full depth).
+   - Assay presets (`atac`, `cutrun`, `cuttag`, `chip`, `input`, `igg`, `wgs`, `hic`, `microc`, `hichip`) and orthogonal sequencing chemistry preset (`--platform illumina` [default] or `--platform ultima` / `ug100`) with automatic Wave-0 adapter/poly-G/dovetail trimming, anchored mate alignment, banded Gotoh DP, and `+4/−5` Tn5 shift applied only on export.
+   - `--platform ultima` enables homopolymer-aware Gotoh alignment (`gap_open = -4`, clipped Gotoh bridging), disables Wave-0 adapter/poly-G trimming and homopolymer-sensitive 18-locus STRs by default, and tightens homopolymer indel filtering while preserving full SNV, WASP, CNV, sex, and DepMap authentication sensitivity.
+   - Peak-caller-free `Signal_QC_Status` (`PASS`, `WARN_LOW_SIGNAL`, `WARN_LOW_COMPLEXITY`, `WARN_OPEN_CHROMATIN_LEAKAGE`, `FAIL_FLAT_BACKGROUND`, `Control_Exempt`, `Not_Applicable`) computed in `< 50 ms` with four calibration guardrails: blacklist/alpha-satellite/multi-start filtering (`Top500_SNR`), 125 kb sliding-median CNV-/amplicon-detrended `Detrended_JSD`, ChIP-only `ChIP_NSC`/`ChIP_RSC`, and `Top500_Promoter_Frac` open-chromatin leakage checks. Reproducible ENCODE calibration panel in [`scripts/calibrate_signal_qc_encode.sh`](scripts/calibrate_signal_qc_encode.sh) (`MAX_READS=3000000` fast mode by default; `MAX_READS=0` for full depth).
    - Default warn-only exit (`0`); opt in to `--fail-on-bad-qc` to exit with code `2` on `FAIL_*` verdicts after writing all output files (never exits `2` on `PASS`, `WARN_*`, `Control_Exempt`, or `Not_Applicable`).
 
-2. **3D Chromatin Conformation (`--assay hic | microc | hichip`)**
-   - Chimeric ligation-junction aligner with walk policies (`5unique`, `5any`, `all`, `mask`), bounded-RAM external merge sort (`--max-hic-mem-mb 2048`), and `±wobble` 2D deduplication (`--hic-dedup-wobble 3`).
+2. **3D Chromatin Conformation (`--assay hic | microc | hichip`, Paired-End & Single-End Chimeric)**
+   - Chimeric ligation-junction aligner supporting both paired-end (`-1`/`-2`/`--interleaved`) and **single-end chimeric reads** (`-1` only, e.g., Ultima Genomics UG 100 intact Hi-C / Micro-C) with `pairtools parse2 --single-end --report-orientation pair` strand symmetry, `--se-pair-pos junction|outer` (default `junction` for variable-length SE dedup), collinear internal-indel collapse, and unligated SE read harvesting for CNV/sex/DepMap SNPs.
+   - Walk policies (`5unique`, `5any`, `all`, `mask`), bounded-RAM external merge sort (`--max-hic-mem-mb 2048`), and `±wobble` 2D deduplication (`--hic-dedup-wobble 3`).
    - Emits 4DN BGZF `.pairs.gz` (optional WASP `allele1`/`allele2` tags via `--emit-allele-pairs`), `.hic_qc.tsv`, `.ps_curve.tsv`, and `.trans_hubs.tsv` alongside sex, CNV, variant, STR, and DepMap QC.
 
 3. **Built-In Forensic QC, Zero-Index `qc` & Companion `.gann v1` Databases (`qc`, `build-db`, `inspect-db`, `cohort-qc`)**
@@ -156,6 +183,15 @@ drongo profile -t 16 \
   --hic-dedup-wobble 3 \
   -1 hic_R1.fastq.gz -2 hic_R2.fastq.gz \
   -o results/HIC_SAMPLE
+
+# 5b. Single-end Ultima Genomics intact Hi-C / Micro-C (e.g. ENCODE ENCSR455KLX)
+drongo profile -t 16 \
+  -x grch38.didx \
+  --assay microc \
+  --platform ultima \
+  --se-pair-pos junction \
+  -1 ENCFF236LBE.fastq.gz,ENCFF308IOH.fastq.gz,ENCFF106PVL.fastq.gz \
+  -o results/A673_ULTIMA_MICROC
 
 # 6. Disable built-in forensic QC when you only want alignments/tracks
 drongo profile -t 16 -x grch38.didx --no-qc -1 r1.fq.gz -2 r2.fq.gz -o results/FAST_ONLY

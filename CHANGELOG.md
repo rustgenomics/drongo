@@ -2,6 +2,18 @@
 
 All notable changes to Drongo are documented in this file.
 
+## v0.5.0
+
+- **Native single-end chimeric 3D Hi-C / Micro-C / HiChIP (`drongo-align`, `drongo-core`, `drongo-cli`):**
+  - Added single-end chimeric ligation-junction alignment (`align_hic_single`, `resolve_hic_single_walk`) matching `pairtools parse2 --single-end --report-orientation pair` strand symmetry, collinear internal-indel collapse (`is_collinear_indel_break`), and `--se-pair-pos junction|outer` (default `junction` for variable-length SE dedup).
+  - Wired single-end `FastqReader` wave execution in `run_hic_profile` with unligated SE read harvesting feeding 100 kb/25 kb CNV bins, DNA sex, and DepMap SNPs without biasing variant DP.
+  - Added `Pass1ExactPairGate::check_and_insert_key` (with `with_max_exact`) and switched `se_linear_gate` from an unbounded `FxHashSet<u64>` to `Pass1ExactPairGate::new()`, keeping dirty RAM flat via 256-way sharded `16M`-exact → fixed 64 MiB Bloom spill on full-depth `500M–1B`-read Ultima intact Hi-C / Micro-C runs.
+- **Orthogonal sequencing chemistry preset (`--platform illumina|ultima`):**
+  - Added `SequencingPlatform` (`Illumina` default; `Ultima` / `ug100` / `ug` / `solaris`), enabling homopolymer-aware Gotoh (`gap_open = -4`, `require_gotoh_on_clips = true`), turning Wave-0 adapter/poly-G trimming and homopolymer-sensitive 18-locus STRs OFF by default, and tightening homopolymer indel guards while preserving full SNV, WASP, CNV, sex, and DepMap auth sensitivity.
+  - Validated live on ENCODE `ENCSR455KLX` (`ENCFF308IOH.fastq.gz`, A673 Ultima single-end intact Hi-C): `5.59 s` on 500k reads (`208k` reads/s at `-t 8`), `A-673` `LOD = 38.5` (`98.8%`) & `XX` sex, `76.5%` cis (`41.8% >= 20 kb`), and bit-exact `-t 1 == -t 8` `.pairs.gz` SHA-256 determinism.
+- **Refreshed full-depth 145.4M-pair K562 benchmarks & docs:**
+  - Updated `README.md` and `.agents/skills/drongo/SKILL.md` to `v0.5.0` with full-depth K562 timings (`78.21 s` Hi-C at `1.47 GiB` dirty RAM, `81.63 s` ATAC with `--emit-bigwig`, `LOD 81.8–1,070.0`, `Signal_QC_Status = PASS` across all 4 1D assays).
+
 ## v0.4.1
 
 - **Dedicated `--assay input` and `--assay igg` control presets (`Control_Exempt`):**

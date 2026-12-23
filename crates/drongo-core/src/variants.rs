@@ -8,7 +8,7 @@ use crate::ann::{AnnBinding, MmapAnn};
 use crate::bgzf::BgzfWriter;
 use crate::chromatin_qc::EnrichedWindow;
 use crate::{DrongoError, Result};
-use drongo_align::{CigarOp, ReadAlignment, UniqueFragment};
+use drongo_align::{CigarOp, ReadAlignment, SequencingPlatform, UniqueFragment};
 use drongo_index::format::IntervalRecord;
 use drongo_index::seq::{base_to_2bit, complement_base};
 use drongo_index::MmapDidx;
@@ -896,6 +896,12 @@ pub struct VariantCallConfig {
     pub hotspot_min_dp: u32,
     pub hotspot_min_alt: u32,
     pub hotspot_min_vaf: f64,
+    /// Minimum adjacent homopolymer length to flag low-VAF indels (`vaf < homopolymer_indel_vaf_cap`).
+    pub homopolymer_indel_min_run: usize,
+    /// VAF ceiling below which indels in `>= homopolymer_indel_min_run` homopolymers are flagged `Homopolymer`.
+    pub homopolymer_indel_vaf_cap: f64,
+    /// Hard homopolymer length at/above which indels are flagged `Homopolymer` regardless of VAF (`usize::MAX` disables).
+    pub homopolymer_indel_hard_run: usize,
 }
 
 impl Default for VariantCallConfig {
@@ -911,7 +917,24 @@ impl Default for VariantCallConfig {
             hotspot_min_dp: 6,
             hotspot_min_alt: 2,
             hotspot_min_vaf: 0.02,
+            homopolymer_indel_min_run: 8,
+            homopolymer_indel_vaf_cap: 0.15,
+            homopolymer_indel_hard_run: usize::MAX,
         }
+    }
+}
+
+impl VariantCallConfig {
+    /// Platform-aware variant calling thresholds: preserves full SNV sensitivity on Ultima
+    /// while tightening homopolymer-length indel guards (`>= 5 bp` below 35% VAF, `>= 8 bp` hard).
+    pub fn for_platform(platform: SequencingPlatform) -> Self {
+        let mut cfg = Self::default();
+        if platform == SequencingPlatform::Ultima {
+            cfg.homopolymer_indel_min_run = 5;
+            cfg.homopolymer_indel_vaf_cap = 0.35;
+            cfg.homopolymer_indel_hard_run = 8;
+        }
+        cfg
     }
 }
 
@@ -1384,10 +1407,12 @@ fn call_accessible_variants_inner(
                     filters.push("OrientationBias");
                 }
             }
-            // Homopolymer indel artifact guard
-            if var_type != "SNV" && vaf < 0.15 {
+            // Homopolymer indel artifact guard (platform-aware for Illumina vs Ultima flow indels)
+            if var_type != "SNV" {
                 let hp = homopolymer_len_around(didx, cid as u32, pos0);
-                if hp >= 8 {
+                if hp >= cfg.homopolymer_indel_hard_run
+                    || (vaf < cfg.homopolymer_indel_vaf_cap && hp >= cfg.homopolymer_indel_min_run)
+                {
                     filters.push("Homopolymer");
                 }
             }

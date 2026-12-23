@@ -36,6 +36,37 @@ pub const HIC_MIN_SEG_SCORE: i32 = 38;
 /// Minimum unpenalized segment score (`score + clip_penalties_paid`) to prevent noisy short clips.
 pub const HIC_MIN_UNPENALIZED_SEG_SCORE: i32 = 44;
 
+/// Coordinate reporting mode for single-end chimeric 3D ligation reads (`pairtools parse2 --single-end`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum SePairPosMode {
+    /// Report the exact ligation junction coordinates: 3'-end of the upstream segment and 5'-end
+    /// of the downstream segment (`pairtools parse2 --single-end --report-position junction`).
+    /// Recommended default for variable-length single-end Micro-C / Ultima UG 100 so read-length
+    /// truncation never prevents PCR duplicate collapsing.
+    #[default]
+    Junction,
+    /// Report outer-most mapped ends: 5'-end of the upstream segment and 3'-end of the downstream
+    /// segment (`pairtools parse2 --single-end --report-position outer`).
+    Outer,
+}
+
+impl SePairPosMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "junction" | "inner" => Some(Self::Junction),
+            "outer" | "ends" => Some(Self::Outer),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Junction => "junction",
+            Self::Outer => "outer",
+        }
+    }
+}
+
 /// 4DN / `pairtools` walk-resolution policy (`--walks-policy`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum WalksPolicy {
@@ -183,6 +214,19 @@ impl HicSegment {
         }
     }
 
+    /// 0-based inner / 3'-most **aligned** coordinate
+    /// (`pos_0based + ref_len - 1` for `+`, `pos_0based` for `-`).
+    #[inline]
+    pub const fn aligned_3p(&self) -> u32 {
+        if !self.aln.is_rc {
+            self.aln
+                .pos_0based
+                .saturating_add(self.aln.ref_len.saturating_sub(1))
+        } else {
+            self.aln.pos_0based
+        }
+    }
+
     #[inline]
     pub const fn aligned_q_len(&self) -> usize {
         self.q_end.saturating_sub(self.q_start) as usize
@@ -228,6 +272,9 @@ pub struct ResolvedHicContact {
     pub pair_type: PairType,
     /// True if this contact is a short linear unligated `FR` fragment (`cis`, `+-`, `<= max_molecule_size`).
     pub is_short_fr: bool,
+    /// True for single-end chimeric pairs where `seg2` was sequenced on the same strand as `seg1`
+    /// and must have its strand flipped (`!seg2.aln.is_rc`) to match paired-end 4DN `pair` orientation.
+    pub flip_seg2_strand: bool,
 }
 
 /// Complete walk-resolution output for one Hi-C / Micro-C / HiChIP read pair.
@@ -1041,8 +1088,15 @@ fn extend_hic_cluster(
     let ug_hit = extend_ungapped_ascii(q_ascii, &sc.ref_buf, diag_in_win, cfg);
     let hit: LinearHit = if let Some(ref u) = ug_hit {
         // Fast path: clean 0-2 mismatch full OR cleanly end-anchored chimeric half skips Gotoh!
+        // Under `--platform ultima` (`require_gotoh_on_clips`), only truly 0-clip full-length
+        // ungapped hits skip Gotoh so internal homopolymer indels are always bridged cleanly.
         let end_anchored = u.left_clip == 0 || u.right_clip == 0;
-        if u.mismatches <= 2 && end_anchored && u.score >= HIC_MIN_SEG_SCORE {
+        let allow_ungapped_fast = if cfg.require_gotoh_on_clips {
+            u.left_clip == 0 && u.right_clip == 0
+        } else {
+            end_anchored
+        };
+        if u.mismatches <= 2 && allow_ungapped_fast && u.score >= HIC_MIN_SEG_SCORE {
             u.clone()
         } else {
             let fast_min = if u.left_clip > 0 || u.right_clip > 0 {
@@ -1166,6 +1220,247 @@ fn query_gap_between(prev: &HicSegment, next: &HicSegment) -> u16 {
     next.q_start.abs_diff(prev.q_end)
 }
 
+/// Check if two adjacent segments `(a, b)` on a single-end read represent a collinear internal
+/// indel/homopolymer break on the SAME contiguous DNA fragment (not a 3D ligation junction).
+#[inline]
+pub fn is_collinear_indel_break(a: &HicSegment, b: &HicSegment) -> bool {
+    if a.aln.chrom_id != b.aln.chrom_id || a.aln.is_rc != b.aln.is_rc {
+        return false;
+    }
+    let ref_delta = if !a.aln.is_rc {
+        (b.aligned_5p() as i64) - (a.aligned_3p() as i64)
+    } else {
+        (a.aligned_3p() as i64) - (b.aligned_5p() as i64)
+    };
+    let q_gap = b.q_start.abs_diff(a.q_end);
+    (-30..=50).contains(&ref_delta) && q_gap <= 50
+}
+
+/// Collapse collinear same-strand indel breaks along a single-end read (keeping the higher-scoring
+/// segment) so large unbridged indels never masquerade as ultra-short cis ligation contacts.
+fn collapse_collinear_se_segments(segs: SmallVec<[HicSegment; 4]>) -> SmallVec<[HicSegment; 4]> {
+    if segs.len() <= 1 {
+        return segs;
+    }
+    let mut out: SmallVec<[HicSegment; 4]> = SmallVec::with_capacity(segs.len());
+    for seg in segs {
+        if let Some(prev) = out.last_mut() {
+            if is_collinear_indel_break(prev, &seg) {
+                if seg.aln.score > prev.aln.score
+                    || (seg.aln.score == prev.aln.score && seg.aln.mapq > prev.aln.mapq)
+                {
+                    *prev = seg;
+                }
+                continue;
+            }
+        }
+        out.push(seg);
+    }
+    out
+}
+
+/// Check if two single-end chimeric segments `(a, b)` (where `b`'s strand is flipped in 4DN `pair`
+/// orientation) form a short linear convergent `FR` (`+-`) DNA molecule within `max_molecule_size`.
+#[inline]
+pub fn is_linear_fr_bridge_se(a: &HicSegment, b: &HicSegment, max_molecule_size: u32) -> bool {
+    if a.aln.chrom_id != b.aln.chrom_id || a.aln.is_rc != b.aln.is_rc {
+        return false;
+    }
+    if !a.aln.is_rc {
+        let lo = a.aligned_5p();
+        let hi = b.aligned_3p();
+        hi.saturating_add(10) >= lo && hi.saturating_sub(lo) <= max_molecule_size
+    } else {
+        let hi = a.aligned_5p();
+        let lo = b.aligned_3p();
+        hi.saturating_add(10) >= lo && hi.saturating_sub(lo) <= max_molecule_size
+    }
+}
+
+/// Align a single-end chimeric Hi-C / Micro-C / HiChIP read (e.g., Ultima Genomics UG 100
+/// intact Hi-C / Micro-C) and resolve 4DN / `pairtools parse2 --single-end` contacts.
+pub fn align_hic_single(
+    didx: &MmapDidx,
+    seq: &[u8],
+    cfg: &AlignConfig,
+    walks_policy: WalksPolicy,
+    hic_min_mapq: u8,
+    sc: &mut HicAlignScratch,
+) -> HicPairOutcome {
+    let segs = align_hic_mate(didx, seq, cfg, hic_min_mapq, sc);
+    resolve_hic_single_walk(
+        segs,
+        walks_policy,
+        DEFAULT_HIC_MAX_MOLECULE_SIZE,
+        DEFAULT_HIC_MAX_INTER_ALIGN_GAP,
+    )
+}
+
+/// Pure single-end chimeric walk resolution (`pairtools parse2 --single-end --report-orientation pair`).
+/// Adjacent ligation segments `(seg_a, seg_b)` emit with `flip_seg2_strand = true` so forward and
+/// reverse-complement reads of the same ligated molecule produce identical canonical 4DN contacts.
+pub fn resolve_hic_single_walk(
+    r1_segs: SmallVec<[HicSegment; 4]>,
+    walks_policy: WalksPolicy,
+    max_molecule_size: u32,
+    _max_inter_align_gap: u16,
+) -> HicPairOutcome {
+    let segs = collapse_collinear_se_segments(r1_segs);
+    let mut contacts: SmallVec<[ResolvedHicContact; 4]> = SmallVec::new();
+    let empty_r2: SmallVec<[HicSegment; 4]> = SmallVec::new();
+
+    // 1. Unmapped (`NN`) or single linear unligated segment (`UN` if unique, else `NN`)
+    if segs.is_empty() {
+        return HicPairOutcome {
+            r1_segs: segs,
+            r2_segs: empty_r2,
+            qc_pair_type: PairType::NN,
+            contacts,
+        };
+    }
+    if segs.len() == 1 {
+        let pt = if segs[0].is_unique {
+            PairType::UN
+        } else {
+            PairType::NN
+        };
+        return HicPairOutcome {
+            r1_segs: segs,
+            r2_segs: empty_r2,
+            qc_pair_type: pt,
+            contacts,
+        };
+    }
+
+    // 2. Standard 2-segment chimeric single-end ligation read (`seg[0] -> junction -> seg[1]`)
+    if segs.len() == 2 {
+        let pt = match (segs[0].is_unique, segs[1].is_unique) {
+            (true, true) => PairType::UU,
+            (false, true) => PairType::MU,
+            (true, false) => PairType::UM,
+            (false, false) => PairType::MM,
+        };
+        if pt == PairType::UU || walks_policy == WalksPolicy::FiveAny {
+            contacts.push(ResolvedHicContact {
+                seg1_from_r1: true,
+                seg1_idx: 0,
+                seg2_from_r1: true,
+                seg2_idx: 1,
+                pair_type: pt,
+                is_short_fr: is_linear_fr_bridge_se(&segs[0], &segs[1], max_molecule_size),
+                flip_seg2_strand: true,
+            });
+        }
+        return HicPairOutcome {
+            r1_segs: segs,
+            r2_segs: empty_r2,
+            qc_pair_type: pt,
+            contacts,
+        };
+    }
+
+    // 3. Multi-way single-end walk (`3..=4` segments on one read)
+    match walks_policy {
+        WalksPolicy::Mask => HicPairOutcome {
+            r1_segs: segs,
+            r2_segs: empty_r2,
+            qc_pair_type: PairType::WW,
+            contacts,
+        },
+        WalksPolicy::FiveUnique => {
+            let mut uniq: SmallVec<[usize; 4]> = SmallVec::new();
+            for (i, s) in segs.iter().enumerate() {
+                if s.is_unique {
+                    uniq.push(i);
+                }
+            }
+            let pt = if uniq.len() >= 2 {
+                let i1 = uniq[0];
+                let i2 = uniq[1];
+                contacts.push(ResolvedHicContact {
+                    seg1_from_r1: true,
+                    seg1_idx: i1 as u8,
+                    seg2_from_r1: true,
+                    seg2_idx: i2 as u8,
+                    pair_type: PairType::UU,
+                    is_short_fr: is_linear_fr_bridge_se(&segs[i1], &segs[i2], max_molecule_size),
+                    flip_seg2_strand: true,
+                });
+                PairType::UU
+            } else if uniq.len() == 1 {
+                if uniq[0] == 0 {
+                    PairType::UM
+                } else {
+                    PairType::MU
+                }
+            } else {
+                PairType::MM
+            };
+            HicPairOutcome {
+                r1_segs: segs,
+                r2_segs: empty_r2,
+                qc_pair_type: pt,
+                contacts,
+            }
+        }
+        WalksPolicy::FiveAny => {
+            let pt = match (segs[0].is_unique, segs[1].is_unique) {
+                (true, true) => PairType::UU,
+                (false, true) => PairType::MU,
+                (true, false) => PairType::UM,
+                (false, false) => PairType::MM,
+            };
+            contacts.push(ResolvedHicContact {
+                seg1_from_r1: true,
+                seg1_idx: 0,
+                seg2_from_r1: true,
+                seg2_idx: 1,
+                pair_type: pt,
+                is_short_fr: is_linear_fr_bridge_se(&segs[0], &segs[1], max_molecule_size),
+                flip_seg2_strand: true,
+            });
+            HicPairOutcome {
+                r1_segs: segs,
+                r2_segs: empty_r2,
+                qc_pair_type: pt,
+                contacts,
+            }
+        }
+        WalksPolicy::All => {
+            let mut uniq: SmallVec<[usize; 4]> = SmallVec::new();
+            for (i, s) in segs.iter().enumerate() {
+                if s.is_unique {
+                    uniq.push(i);
+                }
+            }
+            for w in uniq.windows(2) {
+                let i1 = w[0];
+                let i2 = w[1];
+                contacts.push(ResolvedHicContact {
+                    seg1_from_r1: true,
+                    seg1_idx: i1 as u8,
+                    seg2_from_r1: true,
+                    seg2_idx: i2 as u8,
+                    pair_type: PairType::WW,
+                    is_short_fr: is_linear_fr_bridge_se(&segs[i1], &segs[i2], max_molecule_size),
+                    flip_seg2_strand: true,
+                });
+            }
+            let qc_pt = if contacts.is_empty() {
+                PairType::MM
+            } else {
+                PairType::WW
+            };
+            HicPairOutcome {
+                r1_segs: segs,
+                r2_segs: empty_r2,
+                qc_pair_type: qc_pt,
+                contacts,
+            }
+        }
+    }
+}
+
 /// Align a paired-end Hi-C / Micro-C / HiChIP read pair and resolve walks according to
 /// 4DN / `pairtools` semantics (`5unique`, `5any`, `all`, `mask`).
 pub fn align_hic_pair(
@@ -1243,6 +1538,7 @@ pub fn resolve_hic_walk(
                 seg2_idx: 0,
                 pair_type: pt,
                 is_short_fr: is_linear_fr_bridge(&r1_segs[0], &r2_segs[0], max_molecule_size),
+                flip_seg2_strand: false,
             });
         }
         return HicPairOutcome {
@@ -1273,6 +1569,7 @@ pub fn resolve_hic_walk(
                 seg2_idx: 0,
                 pair_type: PairType::RU,
                 is_short_fr: is_linear_fr_bridge(a, c, max_molecule_size),
+                flip_seg2_strand: false,
             });
             return HicPairOutcome {
                 r1_segs,
@@ -1299,6 +1596,7 @@ pub fn resolve_hic_walk(
                 seg2_idx: 0,
                 pair_type: PairType::UR,
                 is_short_fr: is_linear_fr_bridge(a, c, max_molecule_size),
+                flip_seg2_strand: false,
             });
             return HicPairOutcome {
                 r1_segs,
@@ -1334,6 +1632,7 @@ pub fn resolve_hic_walk(
                             &r2_segs[i2],
                             max_molecule_size,
                         ),
+                        flip_seg2_strand: false,
                     });
                     PairType::UU
                 }
@@ -1362,6 +1661,7 @@ pub fn resolve_hic_walk(
                 seg2_idx: 0,
                 pair_type: pt,
                 is_short_fr: is_linear_fr_bridge(&r1_segs[0], &r2_segs[0], max_molecule_size),
+                flip_seg2_strand: false,
             });
             HicPairOutcome {
                 r1_segs,
@@ -1408,6 +1708,7 @@ pub fn resolve_hic_walk(
                     seg2_idx: i2,
                     pair_type: PairType::WW,
                     is_short_fr: is_linear_fr_bridge(s1, s2, max_molecule_size),
+                    flip_seg2_strand: false,
                 });
             }
             let qc_pt = if contacts.is_empty() {
@@ -1666,5 +1967,142 @@ mod tests {
             "Hi-C 1-SNP truncated repeat must cap MAPQ <= 3, got {}",
             hs_rep[0].aln.mapq
         );
+    }
+
+    #[test]
+    fn test_ultima_single_end_chimeric_symmetry_homopolymer_and_collinear_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("ultima_se.fa");
+        let didx_path = dir.path().join("ultima_se.didx");
+
+        let make_seq = |seed: u64, len: usize| -> Vec<u8> {
+            let bases = *b"ACGT";
+            let mut st = seed;
+            (0..len)
+                .map(|_| {
+                    st = mix64(st);
+                    bases[(st & 3) as usize]
+                })
+                .collect()
+        };
+        let chr1 = make_seq(0xABCD_1234_5678_90EF, 120_000);
+        let chr2 = make_seq(0xFEDC_BA98_7654_3210, 120_000);
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&chr1).unwrap();
+            writeln!(f).unwrap();
+            writeln!(f, ">chr2").unwrap();
+            f.write_all(&chr2).unwrap();
+            writeln!(f).unwrap();
+        }
+        build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &IndexBuildConfig {
+                embed_grch38_metadata: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+
+        let ultima_cfg = AlignConfig {
+            gap_open: -4,
+            require_gotoh_on_clips: true,
+            ..AlignConfig::default()
+        };
+        let mut sc = HicAlignScratch::new();
+
+        // 1. Forward vs reverse-complement single-end chimeric molecule symmetry!
+        //    Molecule: chr1:10_000..10_080 (+) ligated to revcomp(chr2:40_000..40_090) (-)
+        let mut fwd_mol = Vec::with_capacity(170);
+        fwd_mol.extend_from_slice(&chr1[10_000..10_080]);
+        fwd_mol.extend_from_slice(&revcomp(&chr2[40_000..40_090]));
+        let rc_mol = revcomp(&fwd_mol);
+
+        let res_f = align_hic_single(&didx, &fwd_mol, &ultima_cfg, WalksPolicy::FiveUnique, 10, &mut sc);
+        let res_r = align_hic_single(&didx, &rc_mol, &ultima_cfg, WalksPolicy::FiveUnique, 10, &mut sc);
+        assert_eq!(res_f.qc_pair_type, PairType::UU);
+        assert_eq!(res_r.qc_pair_type, PairType::UU);
+        assert_eq!(res_f.contacts.len(), 1);
+        assert_eq!(res_r.contacts.len(), 1);
+        assert!(res_f.contacts[0].flip_seg2_strand);
+        assert!(res_r.contacts[0].flip_seg2_strand);
+
+        // Both Junction and Outer coordinates + flipped seg2 strands must match identically after canonicalization!
+        let f1 = &res_f.r1_segs[res_f.contacts[0].seg1_idx as usize];
+        let f2 = &res_f.r1_segs[res_f.contacts[0].seg2_idx as usize];
+        let r1 = &res_r.r1_segs[res_r.contacts[0].seg1_idx as usize];
+        let r2 = &res_r.r1_segs[res_r.contacts[0].seg2_idx as usize];
+
+        let canon = |a: &HicSegment, b: &HicSegment, mode: SePairPosMode| {
+            let (p1, p2) = match mode {
+                SePairPosMode::Junction => (a.aligned_3p(), b.aligned_5p()),
+                SePairPosMode::Outer => (a.aligned_5p(), b.aligned_3p()),
+            };
+            let k1 = (a.aln.chrom_id, p1, a.aln.is_rc);
+            let k2 = (b.aln.chrom_id, p2, !b.aln.is_rc);
+            if k1 <= k2 { (k1, k2) } else { (k2, k1) }
+        };
+        assert_eq!(
+            canon(f1, f2, SePairPosMode::Junction),
+            canon(r1, r2, SePairPosMode::Junction),
+            "SE Junction canonical contact must be identical for forward vs RC reads!"
+        );
+        assert_eq!(
+            canon(f1, f2, SePairPosMode::Outer),
+            canon(r1, r2, SePairPosMode::Outer),
+            "SE Outer canonical contact must be identical for forward vs RC reads!"
+        );
+
+        // 2. Ultima homopolymer 1-bp deletion inside Segment A must be bridged by Gotoh (NOT split into 2 segments!)
+        let mut hp_chim = Vec::with_capacity(190);
+        hp_chim.extend_from_slice(&chr1[20_000..20_045]);
+        hp_chim.extend_from_slice(&chr1[20_046..20_100]); // 1 bp deletion at offset 45
+        hp_chim.extend_from_slice(&chr2[60_000..60_090]);
+        let res_hp = align_hic_single(&didx, &hp_chim, &ultima_cfg, WalksPolicy::FiveUnique, 10, &mut sc);
+        assert_eq!(
+            res_hp.r1_segs.len(),
+            2,
+            "1-bp homopolymer del inside seg A must bridge cleanly into 2 segments, got {:?}",
+            res_hp.r1_segs
+        );
+        assert_eq!(res_hp.qc_pair_type, PairType::UU);
+        assert_eq!(res_hp.r1_segs[0].aln.chrom_id, 0);
+        assert!(res_hp.r1_segs[0].aligned_3p().abs_diff(20_099) <= 4);
+        assert_eq!(res_hp.r1_segs[1].aln.chrom_id, 1);
+        assert!(res_hp.r1_segs[1].aligned_5p().abs_diff(60_000) <= 4);
+
+        // 3. Unligated single-end read with a 25 bp internal deletion must collapse (NOT emit a fake cis contact!)
+        let mut big_del = Vec::with_capacity(160);
+        big_del.extend_from_slice(&chr1[30_000..30_080]);
+        big_del.extend_from_slice(&chr1[30_105..30_185]); // 25 bp deletion
+        let res_del = align_hic_single(&didx, &big_del, &ultima_cfg, WalksPolicy::FiveUnique, 10, &mut sc);
+        assert_eq!(
+            res_del.qc_pair_type,
+            PairType::UN,
+            "collinear 25bp internal deletion must collapse to UN (not UU contact), got {:?}",
+            res_del.r1_segs
+        );
+        assert!(res_del.contacts.is_empty());
+
+        // 4. 3-segment single-end walk (chr1 -> chr2 -> chr1_far) under FiveUnique vs All vs Mask
+        let mut walk3 = Vec::with_capacity(225);
+        walk3.extend_from_slice(&chr1[50_000..50_075]);
+        walk3.extend_from_slice(&chr2[70_000..70_075]);
+        walk3.extend_from_slice(&chr1[95_000..95_075]);
+        let w_5u = align_hic_single(&didx, &walk3, &ultima_cfg, WalksPolicy::FiveUnique, 10, &mut sc);
+        assert_eq!(w_5u.r1_segs.len(), 3);
+        assert_eq!(w_5u.qc_pair_type, PairType::UU);
+        assert_eq!(w_5u.contacts.len(), 1);
+        let w_all = align_hic_single(&didx, &walk3, &ultima_cfg, WalksPolicy::All, 10, &mut sc);
+        assert_eq!(w_all.qc_pair_type, PairType::WW);
+        assert_eq!(w_all.contacts.len(), 2);
+        let w_mask = align_hic_single(&didx, &walk3, &ultima_cfg, WalksPolicy::Mask, 10, &mut sc);
+        assert_eq!(w_mask.qc_pair_type, PairType::WW);
+        assert!(w_mask.contacts.is_empty());
     }
 }

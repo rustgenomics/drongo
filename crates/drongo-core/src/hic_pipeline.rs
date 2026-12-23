@@ -48,9 +48,11 @@ use crate::variants::{
 };
 use crate::{DrongoError, Result};
 use drongo_align::{
-    align_hic_pair, compute_paired_trim, probe_adapter_profile_paired, AlignScratch, AssayPreset,
-    HicAlignScratch, LibraryComplexity, PairedFastqReader, PairedQualChunk, Tn5ShiftMode, UmiMode,
-    UniqueFragment, DEFAULT_CHUNK_SIZE,
+    align_hic_pair, align_hic_single, compute_paired_trim, compute_single_trim,
+    probe_adapter_profile_paired, probe_adapter_profile_single, single_fragment_key, AlignScratch,
+    AssayPreset, FastqReader, HicAlignScratch, LibraryComplexity, PairedFastqReader,
+    PairedQualChunk, QualFastqChunk, SePairPosMode, Tn5ShiftMode, UmiMode, UniqueFragment,
+    DEFAULT_CHUNK_SIZE,
 };
 use drongo_index::seq::mix64;
 use drongo_index::MmapDidx;
@@ -75,6 +77,16 @@ struct HicStrEvent {
     max_len: u16,
 }
 
+/// Unligated single-segment nuclear alignment from single-end Hi-C / Micro-C (e.g. Ultima UG 100),
+/// carried into Pass-1 dedup so unligated reads still contribute to DNA sex, CNV bins, and DepMap SNPs.
+struct SeLinearRead {
+    chrom_id: u16,
+    start: u32,
+    end: u32,
+    mapq: u8,
+    dedup_key: u64,
+}
+
 struct HicChunkResult {
     total_pairs: u64,
     mapped_pairs: u64,
@@ -91,6 +103,10 @@ struct HicChunkResult {
     var_events: Vec<VarObsEvent>,
     /// Primary-contact-indexed STR observations.
     str_events: Vec<HicStrEvent>,
+    /// Single-end unligated linear nuclear reads (empty in PE mode).
+    se_linear_reads: Vec<SeLinearRead>,
+    /// Tracked-site observations indexed by `se_linear_reads` (empty in PE mode).
+    se_site_events: Vec<SiteObsEvent>,
     microbial_acc: MicrobialAccum,
 }
 
@@ -224,6 +240,8 @@ fn process_hic_subchunk(
         site_events: Vec::new(),
         var_events: Vec::new(),
         str_events: Vec::new(),
+        se_linear_reads: Vec::new(),
+        se_site_events: Vec::new(),
         microbial_acc: MicrobialAccum::new(num_taxa),
     };
     let chroms = didx.chroms();
@@ -513,15 +531,332 @@ fn process_hic_subchunk(
     res
 }
 
-/// Run the single-pass 3D chromatin profiling pipeline for `--assay hic | microc | hichip`.
+/// Process a sub-chunk of single-end chimeric Hi-C / Micro-C / HiChIP reads (e.g. Ultima UG 100).
+#[allow(clippy::too_many_arguments)]
+fn process_hic_subchunk_se(
+    chunk: &QualFastqChunk,
+    start: usize,
+    end: usize,
+    base_read_idx: u64,
+    didx: &MmapDidx,
+    adp: &drongo_align::AdapterProfile,
+    cfg: &ProfileConfig,
+    tracked: Option<&TrackedSiteIndex>,
+    var_target: Option<&VariantTargetIndex>,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
+    str_idx: &StrProfilerIndex,
+    num_taxa: usize,
+    hic_scratch: &mut HicAlignScratch,
+    wasp_scratch: &mut AlignScratch,
+    var_ref_buf: &mut Vec<u8>,
+    tmp_ev1: &mut Vec<SiteObsEvent>,
+    tmp_ev2: &mut Vec<SiteObsEvent>,
+    tmp_str: &mut StrAccum,
+) -> HicChunkResult {
+    let n = end - start;
+    let mut res = HicChunkResult {
+        total_pairs: n as u64,
+        mapped_pairs: 0,
+        adapter_trimmed: 0,
+        polyg_trimmed: 0,
+        hic_qc: HicQcAccum::new(),
+        contacts: Vec::with_capacity(n),
+        spikein_hits: Vec::new(),
+        site_events: Vec::new(),
+        var_events: Vec::new(),
+        str_events: Vec::new(),
+        se_linear_reads: Vec::new(),
+        se_site_events: Vec::new(),
+        microbial_acc: MicrobialAccum::new(num_taxa),
+    };
+    let chroms = didx.chroms();
+
+    for i in start..end {
+        let r1_raw = chunk.seq(i);
+        let q1_raw = chunk.qual(i);
+        let (s1, q1) = if cfg.enable_adapter_trim {
+            let tr = compute_single_trim(r1_raw, adp);
+            if tr.trimmed_adapter {
+                res.adapter_trimmed += 1;
+            }
+            if tr.trimmed_polyg {
+                res.polyg_trimmed += 1;
+            }
+            (&r1_raw[..tr.len], &q1_raw[..tr.len.min(q1_raw.len())])
+        } else {
+            (r1_raw, q1_raw)
+        };
+
+        let out = align_hic_single(
+            didx,
+            s1,
+            &cfg.align,
+            cfg.walks_policy,
+            cfg.min_mapq,
+            hic_scratch,
+        );
+        res.hic_qc.record_raw_pair_type(out.qc_pair_type);
+
+        if out.r1_segs.is_empty() {
+            if let Some(mic) = microbial {
+                mic.screen_unmapped_pair(s1, &[], &mut res.microbial_acc);
+            }
+            continue;
+        }
+        res.mapped_pairs += 1;
+
+        let umi = chunk.umi(i);
+        if out.contacts.is_empty() {
+            // Unligated 1-segment linear read: still harvest spike-in, chrM, CNV/sex depth, and DepMap SNPs!
+            if out.r1_segs.len() == 1 {
+                let seg = &out.r1_segs[0];
+                let cid = seg.aln.chrom_id as usize;
+                let c = &chroms[cid];
+                if c.is_spikein() {
+                    if seg.aln.mapq >= cfg.min_mapq.min(20) {
+                        let sp_key = single_fragment_key(
+                            seg.aln.chrom_id,
+                            seg.aligned_5p(),
+                            seg.aln.is_rc,
+                            umi,
+                        );
+                        res.spikein_hits.push((cid as u16, sp_key));
+                    }
+                } else if c.is_chrm() {
+                    res.hic_qc.chrm_pairs += 1;
+                } else if seg.aln.mapq >= 20 {
+                    let se_idx = res.se_linear_reads.len() as u32;
+                    let dedup_key = single_fragment_key(
+                        seg.aln.chrom_id,
+                        seg.aligned_5p(),
+                        seg.aln.is_rc,
+                        umi,
+                    );
+                    res.se_linear_reads.push(SeLinearRead {
+                        chrom_id: cid as u16,
+                        start: seg.aln.pos_0based,
+                        end: seg.aln.end_0based(),
+                        mapq: seg.aln.mapq,
+                        dedup_key,
+                    });
+                    if let Some(tr) = tracked {
+                        let (sub_s, sub_q, sub_aln) = seg.subslice_for_downstream(s1, q1);
+                        let wasp_opt = if cfg.enable_wasp {
+                            Some((&cfg.align, &mut *wasp_scratch))
+                        } else {
+                            None
+                        };
+                        tr.collect_single_site_events(
+                            didx,
+                            se_idx,
+                            &sub_aln,
+                            sub_s,
+                            sub_q,
+                            20,
+                            wasp_opt,
+                            &mut res.se_site_events,
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+
+        let global_pair_idx = base_read_idx + (i as u64);
+        let mut counted_chrm = false;
+        let mut collected_primary_obs = false;
+
+        for (sub_idx, hc) in out.contacts.iter().enumerate() {
+            let seg1 = &out.r1_segs[hc.seg1_idx as usize];
+            let seg2 = &out.r1_segs[hc.seg2_idx as usize];
+            let cid1 = seg1.aln.chrom_id as usize;
+            let cid2 = seg2.aln.chrom_id as usize;
+            let c1 = &chroms[cid1];
+            let c2 = &chroms[cid2];
+
+            if c1.is_spikein() || c2.is_spikein() {
+                if c1.is_spikein()
+                    && c2.is_spikein()
+                    && seg1.aln.mapq.min(seg2.aln.mapq) >= cfg.min_mapq.min(20)
+                {
+                    let sp_key = mix64(
+                        ((cid1 as u64) << 48)
+                            ^ ((cid2 as u64) << 32)
+                            ^ ((seg1.aligned_3p() as u64) << 16)
+                            ^ (seg2.aligned_5p() as u64)
+                            ^ umi,
+                    );
+                    res.spikein_hits.push((cid1 as u16, sp_key));
+                }
+                continue;
+            }
+
+            if c1.is_chrm() || c2.is_chrm() {
+                if !counted_chrm {
+                    res.hic_qc.chrm_pairs += 1;
+                    counted_chrm = true;
+                }
+                if !cfg.keep_chrm {
+                    continue;
+                }
+            }
+
+            if hc.pair_type.is_valid_contact()
+                && (seg1.aln.mapq < cfg.min_mapq || seg2.aln.mapq < cfg.min_mapq)
+            {
+                continue;
+            }
+
+            let contact_local_idx = res.contacts.len() as u32;
+            let is_primary = !collected_primary_obs;
+            let need_sub = is_primary || (cfg.emit_allele_pairs && tracked.is_some());
+            let mut allele1 = ALLELE_NONE;
+            let mut allele2 = ALLELE_NONE;
+
+            if need_sub {
+                let (sub_s1, sub_q1, sub_aln1) = seg1.subslice_for_downstream(s1, q1);
+                let (sub_s2, sub_q2, sub_aln2) = seg2.subslice_for_downstream(s1, q1);
+
+                if let Some(tr) = tracked {
+                    tmp_ev1.clear();
+                    tmp_ev2.clear();
+                    if sub_aln1.mapq >= 20 && !c1.is_chrm() {
+                        let wasp_opt = if cfg.enable_wasp {
+                            Some((&cfg.align, &mut *wasp_scratch))
+                        } else {
+                            None
+                        };
+                        tr.collect_single_site_events(
+                            didx,
+                            contact_local_idx,
+                            &sub_aln1,
+                            sub_s1,
+                            sub_q1,
+                            20,
+                            wasp_opt,
+                            tmp_ev1,
+                        );
+                        for ev in tmp_ev1.iter() {
+                            if ev.wasp_pass {
+                                allele1 = merge_anchor_allele(allele1, ev.is_alt);
+                            }
+                        }
+                    }
+                    if sub_aln2.mapq >= 20 && !c2.is_chrm() {
+                        let wasp_opt = if cfg.enable_wasp {
+                            Some((&cfg.align, &mut *wasp_scratch))
+                        } else {
+                            None
+                        };
+                        tr.collect_single_site_events(
+                            didx,
+                            contact_local_idx,
+                            &sub_aln2,
+                            sub_s2,
+                            sub_q2,
+                            20,
+                            wasp_opt,
+                            tmp_ev2,
+                        );
+                        for ev in tmp_ev2.iter() {
+                            if ev.wasp_pass {
+                                allele2 = merge_anchor_allele(allele2, ev.is_alt);
+                            }
+                        }
+                    }
+                    if is_primary {
+                        merge_hic_overlapping_site_events(tmp_ev1, tmp_ev2, &mut res.site_events);
+                    }
+                }
+
+                if is_primary {
+                    if let Some(vt) = var_target {
+                        collect_hic_pair_var_obs(
+                            didx,
+                            vt,
+                            contact_local_idx,
+                            &sub_aln1,
+                            sub_s1,
+                            sub_q1,
+                            c1.is_chrm(),
+                            &sub_aln2,
+                            sub_s2,
+                            sub_q2,
+                            c2.is_chrm(),
+                            var_ref_buf,
+                            &mut res.var_events,
+                        );
+                    }
+                    if cfg.emit_str && !str_idx.is_empty() {
+                        if !c1.is_chrm() {
+                            str_idx.observe_single_read(&sub_aln1, sub_s1, tmp_str);
+                        }
+                        if !c2.is_chrm() {
+                            str_idx.observe_single_read(&sub_aln2, sub_s2, tmp_str);
+                        }
+                        for (li, map) in tmp_str.allele_counts.iter_mut().enumerate() {
+                            if !map.is_empty() {
+                                let mlen = tmp_str.max_frag_len[li];
+                                for (&code, &cnt) in map.iter() {
+                                    for _ in 0..cnt {
+                                        res.str_events.push(HicStrEvent {
+                                            contact_local_idx,
+                                            locus_idx: li,
+                                            allele_code: code,
+                                            max_len: mlen,
+                                        });
+                                    }
+                                }
+                                map.clear();
+                                tmp_str.max_frag_len[li] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let rc1 = seg1.aln.is_rc;
+            let rc2 = if hc.flip_seg2_strand {
+                !seg2.aln.is_rc
+            } else {
+                seg2.aln.is_rc
+            };
+            let (p1, p2) = match cfg.se_pair_pos {
+                SePairPosMode::Junction => (seg1.aligned_3p(), seg2.aligned_5p()),
+                SePairPosMode::Outer => (seg1.aligned_5p(), seg2.aligned_3p()),
+            };
+            let sort_tie = (((global_pair_idx as u32) & 0x3FFF_FFFF) << 2) | ((sub_idx as u32) & 3);
+            let contact = HicContact::new_canonical(
+                cid1 as u16,
+                p1,
+                rc1,
+                seg1.aln.mapq,
+                allele1,
+                cid2 as u16,
+                p2,
+                rc2,
+                seg2.aln.mapq,
+                allele2,
+                hc.pair_type,
+                hc.is_short_fr,
+                umi,
+                sort_tie,
+            );
+            res.contacts.push((contact, is_primary));
+            if is_primary {
+                collected_primary_obs = true;
+            }
+        }
+    }
+
+    res
+}
+
+/// Run the single-pass 3D chromatin profiling pipeline for `--assay hic | microc | hichip`
+/// (supports both paired-end and single-end chimeric reads such as Ultima Genomics UG 100).
 pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutputs> {
     let t0 = Instant::now();
-    if cfg.r2.is_none() && !cfg.interleaved {
-        return Err(DrongoError::InvalidParam(format!(
-            "--assay {} requires paired-end FASTQ input (-2/--r2 or --interleaved)",
-            cfg.assay.as_str()
-        )));
-    }
+    let is_single_end = cfg.r2.is_none() && !cfg.interleaved;
     if let Some(parent) = cfg.out_prefix.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -607,346 +942,6 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     let mut polyg_trimmed = 0u64;
     let chroms = didx.chroms();
 
-    let mut reduce_hic_chunk = |cr: HicChunkResult,
-                                sorter: &mut HicContactSorter,
-                                pass1_gate: &mut Pass1ExactPairGate,
-                                hic_qc: &mut HicQcAccum,
-                                native_spikein: &mut FxHashMap<String, NativeHicSpikeInAcc>,
-                                site_counts: &mut [TrackedSiteCounts],
-                                var_pileup: &mut VariantPileup,
-                                microbial_acc: &mut MicrobialAccum,
-                                str_acc: &mut StrAccum|
-     -> Result<()> {
-        total_pairs += cr.total_pairs;
-        mapped_pairs += cr.mapped_pairs;
-        adapter_trimmed += cr.adapter_trimmed;
-        polyg_trimmed += cr.polyg_trimmed;
-        hic_qc.merge_raw(&cr.hic_qc);
-        microbial_acc.merge_from(cr.microbial_acc);
-
-        for (cid, sp_key) in cr.spikein_hits {
-            let sp = didx.get_str(chroms[cid as usize].canonical_name);
-            let acc = if let Some(existing) = native_spikein.get_mut(sp) {
-                existing
-            } else {
-                native_spikein.entry(sp.to_owned()).or_default()
-            };
-            acc.mapped_pairs += 1;
-            if cfg.enable_dedup {
-                acc.unique_keys.insert(sp_key);
-            }
-        }
-
-        let need_gate_mask = !cr.site_events.is_empty()
-            || !cr.var_events.is_empty()
-            || !cr.str_events.is_empty();
-        let mut kept_pos: Vec<u32> = if need_gate_mask {
-            vec![u32::MAX; cr.contacts.len()]
-        } else {
-            Vec::new()
-        };
-
-        for (ci, (contact, is_primary)) in cr.contacts.into_iter().enumerate() {
-            if need_gate_mask && is_primary {
-                let pass = !cfg.enable_dedup || pass1_gate.check_and_insert(&contact);
-                if pass {
-                    kept_pos[ci] = contact.pos1;
-                }
-            }
-            sorter.push(contact)?;
-        }
-
-        if !cr.site_events.is_empty() {
-            for ev in cr.site_events {
-                if kept_pos[ev.frag_local_idx as usize] != u32::MAX {
-                    let sc = &mut site_counts[ev.site_idx as usize];
-                    match (ev.is_alt, ev.is_rc) {
-                        (false, false) => sc.ref_fwd = sc.ref_fwd.saturating_add(1),
-                        (false, true) => sc.ref_rev = sc.ref_rev.saturating_add(1),
-                        (true, false) => sc.alt_fwd = sc.alt_fwd.saturating_add(1),
-                        (true, true) => sc.alt_rev = sc.alt_rev.saturating_add(1),
-                    }
-                    if ev.wasp_pass {
-                        if ev.is_alt {
-                            sc.wasp_alt = sc.wasp_alt.saturating_add(1);
-                        } else {
-                            sc.wasp_ref = sc.wasp_ref.saturating_add(1);
-                        }
-                    } else {
-                        sc.wasp_dropped = sc.wasp_dropped.saturating_add(1);
-                    }
-                }
-            }
-        }
-        if !cr.var_events.is_empty() {
-            if let Some(vt) = var_target_opt.as_ref() {
-                for ev in &cr.var_events {
-                    let fs = kept_pos[ev.frag_local_idx as usize];
-                    if fs != u32::MAX {
-                        let is_hs = vt.hotspot_at(ev.chrom_id, ev.pos_0based).is_some();
-                        var_pileup.observe(ev, fs, is_hs);
-                    }
-                }
-            }
-        }
-        if !cr.str_events.is_empty() {
-            for se in cr.str_events {
-                if kept_pos[se.contact_local_idx as usize] != u32::MAX {
-                    *str_acc.allele_counts[se.locus_idx]
-                        .entry(se.allele_code)
-                        .or_insert(0) += 1;
-                    if se.max_len > str_acc.max_frag_len[se.locus_idx] {
-                        str_acc.max_frag_len[se.locus_idx] = se.max_len;
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
-
-    // Double-buffered paired-end FASTQ reader -> Rayon parallel chimeric alignment -> deterministic reduce
-    let mut reader = if cfg.interleaved {
-        PairedFastqReader::open_interleaved(&cfg.r1, cfg.umi_mode)?
-    } else {
-        PairedFastqReader::open_separate(
-            &cfg.r1,
-            cfg.r2.as_ref().expect("r2 checked"),
-            cfg.umi_mode,
-        )?
-    };
-    let mut pool_a: Vec<PairedQualChunk> = (0..wave_chunks)
-        .map(|_| PairedQualChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
-        .collect();
-    let mut chunk_id = 0u64;
-    let mut global_pair_cursor = 0u64;
-
-    // Wave-0: synchronous load of up to 3 chunks for deterministic adapter/poly-G profiling
-    let w0_cap = 3.min(wave_chunks);
-    let w0_len = reader.fill_wave(&mut pool_a[..w0_cap], &mut chunk_id, DEFAULT_CHUNK_SIZE)?;
-    let mut w0_bases: Vec<u64> = Vec::with_capacity(w0_len);
-    for slot in &pool_a[..w0_len] {
-        w0_bases.push(global_pair_cursor);
-        global_pair_cursor += slot.len() as u64;
-    }
-    let adp = if cfg.enable_adapter_trim && w0_len > 0 {
-        probe_adapter_profile_paired(&pool_a[..w0_len])
-    } else {
-        drongo_align::chromatin_default_profile()
-    };
-
-    let pool_b: Vec<PairedQualChunk> = (0..wave_chunks)
-        .map(|_| PairedQualChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
-        .collect();
-    let pool_c: Vec<PairedQualChunk> = (0..wave_chunks)
-        .map(|_| PairedQualChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
-        .collect();
-    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<PairedQualChunk>>(3);
-    let (work_tx, work_rx) = mpsc::sync_channel::<
-        std::result::Result<(Vec<PairedQualChunk>, Vec<u64>), genomics_core::CoreError>,
-    >(3);
-    let _ = free_tx.send(pool_b);
-    let _ = free_tx.send(pool_c);
-
-    let align_hic_wave = |chunks: &[PairedQualChunk], bases: &[u64]| -> Vec<HicChunkResult> {
-        let mut tasks: Vec<(usize, usize, usize, u64)> = Vec::with_capacity(chunks.len() * 16);
-        for (ci, ch) in chunks.iter().enumerate() {
-            let len = ch.len();
-            let base = bases[ci];
-            let mut s = 0usize;
-            while s < len {
-                let e = (s + HIC_SUB_CHUNK).min(len);
-                tasks.push((ci, s, e, base));
-                s = e;
-            }
-        }
-        tasks
-            .into_par_iter()
-            .map_init(
-                || {
-                    (
-                        HicAlignScratch::new(),
-                        AlignScratch::new(),
-                        Vec::with_capacity(256),
-                        Vec::with_capacity(8),
-                        Vec::with_capacity(8),
-                        StrAccum::new(str_idx.loci.len()),
-                    )
-                },
-                |(hic_sc, wasp_sc, var_ref_buf, ev1, ev2, tmp_str), (ci, s, e, base)| {
-                    process_hic_subchunk(
-                        &chunks[ci],
-                        s,
-                        e,
-                        base,
-                        didx,
-                        &adp,
-                        cfg,
-                        tracked_opt.as_ref(),
-                        var_target_opt.as_ref(),
-                        microbial_screen_opt,
-                        &str_idx,
-                        num_taxa,
-                        hic_sc,
-                        wasp_sc,
-                        var_ref_buf,
-                        ev1,
-                        ev2,
-                        tmp_str,
-                    )
-                },
-            )
-            .collect()
-    };
-
-    let mut io_err: Option<DrongoError> = None;
-    let mut merge_err: Option<DrongoError> = None;
-    std::thread::scope(|s| {
-        let reader_handle = s.spawn(move || {
-            while let Ok(mut buf) = free_rx.recv() {
-                match reader.fill_wave(&mut buf, &mut chunk_id, DEFAULT_CHUNK_SIZE) {
-                    Ok(0) => break,
-                    Ok(filled) => {
-                        let mut bases = Vec::with_capacity(filled);
-                        for slot in &buf[..filled] {
-                            bases.push(global_pair_cursor);
-                            global_pair_cursor += slot.len() as u64;
-                        }
-                        if work_tx.send(Ok((buf, bases))).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = work_tx.send(Err(e));
-                        break;
-                    }
-                }
-            }
-        });
-
-        if use_merge_thread {
-            let (merge_tx, merge_rx) = mpsc::sync_channel::<Vec<HicChunkResult>>(2);
-            let sorter_ref = &mut sorter;
-            let pass1_ref = &mut pass1_gate;
-            let hic_qc_ref = &mut hic_qc;
-            let spike_ref = &mut native_spikein;
-            let site_ref = &mut site_counts;
-            let var_ref = &mut var_pileup;
-            let mic_ref = &mut microbial_acc;
-            let str_ref = &mut str_acc;
-            let reduce_ref = &mut reduce_hic_chunk;
-            let merge_handle = s.spawn(move || -> Option<DrongoError> {
-                while let Ok(wave_res) = merge_rx.recv() {
-                    for cr in wave_res {
-                        if let Err(e) = reduce_ref(
-                            cr,
-                            sorter_ref,
-                            pass1_ref,
-                            hic_qc_ref,
-                            spike_ref,
-                            site_ref,
-                            var_ref,
-                            mic_ref,
-                            str_ref,
-                        ) {
-                            return Some(e);
-                        }
-                    }
-                }
-                None
-            });
-
-            if w0_len > 0 {
-                let results = align_hic_wave(&pool_a[..w0_len], &w0_bases[..w0_len]);
-                let _ = merge_tx.send(results);
-            }
-            let _ = free_tx.send(pool_a);
-
-            while let Ok(msg) = work_rx.recv() {
-                match msg {
-                    Ok((buf, bases)) => {
-                        let filled = bases.len();
-                        let results = align_hic_wave(&buf[..filled], &bases[..filled]);
-                        if merge_tx.send(results).is_err() {
-                            break;
-                        }
-                        let _ = free_tx.send(buf);
-                    }
-                    Err(e) => {
-                        io_err = Some(e.into());
-                        break;
-                    }
-                }
-            }
-            drop(free_tx);
-            drop(merge_tx);
-            let _ = reader_handle.join();
-            merge_err = merge_handle.join().expect("Hi-C merge thread panicked");
-        } else {
-            if w0_len > 0 {
-                for cr in align_hic_wave(&pool_a[..w0_len], &w0_bases[..w0_len]) {
-                    if let Err(e) = reduce_hic_chunk(
-                        cr,
-                        &mut sorter,
-                        &mut pass1_gate,
-                        &mut hic_qc,
-                        &mut native_spikein,
-                        &mut site_counts,
-                        &mut var_pileup,
-                        &mut microbial_acc,
-                        &mut str_acc,
-                    ) {
-                        io_err = Some(e);
-                        break;
-                    }
-                }
-            }
-            let _ = free_tx.send(pool_a);
-
-            if io_err.is_none() {
-                while let Ok(msg) = work_rx.recv() {
-                    match msg {
-                        Ok((buf, bases)) => {
-                            let filled = bases.len();
-                            for cr in align_hic_wave(&buf[..filled], &bases[..filled]) {
-                                if let Err(e) = reduce_hic_chunk(
-                                    cr,
-                                    &mut sorter,
-                                    &mut pass1_gate,
-                                    &mut hic_qc,
-                                    &mut native_spikein,
-                                    &mut site_counts,
-                                    &mut var_pileup,
-                                    &mut microbial_acc,
-                                    &mut str_acc,
-                                ) {
-                                    io_err = Some(e);
-                                    break;
-                                }
-                            }
-                            if io_err.is_some() {
-                                break;
-                            }
-                            let _ = free_tx.send(buf);
-                        }
-                        Err(e) => {
-                            io_err = Some(e.into());
-                            break;
-                        }
-                    }
-                }
-            }
-            drop(free_tx);
-            let _ = reader_handle.join();
-        }
-    });
-    if let Some(e) = io_err.or(merge_err) {
-        return Err(e);
-    }
-
-    // Reclaim Pass-1 exact gate and variant singleton tables before sort/dedup stream!
-    drop(pass1_gate);
-    var_pileup.drop_singletons();
-
     // Prepare streaming 100 kb / 25 kb bin tables (zero-UniqueFragment DNA sex & CNV for Hi-C/Micro-C!)
     let n_chroms = chroms.len();
     let bins_100k = didx.cnv_bins_100k();
@@ -975,6 +970,619 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     let mut counts_100k_mq30 = vec![0u32; bins_100k.len()];
     let mut counts_25k_all = vec![0u32; bins_25k.len()];
     let mut total_cnv_anchors = 0u64;
+    let mut se_linear_gate = Pass1ExactPairGate::new();
+
+    struct ReduceState<'a> {
+        sorter: &'a mut HicContactSorter,
+        pass1_gate: &'a mut Pass1ExactPairGate,
+        se_linear_gate: &'a mut Pass1ExactPairGate,
+        hic_qc: &'a mut HicQcAccum,
+        native_spikein: &'a mut FxHashMap<String, NativeHicSpikeInAcc>,
+        site_counts: &'a mut [TrackedSiteCounts],
+        var_pileup: &'a mut VariantPileup,
+        microbial_acc: &'a mut MicrobialAccum,
+        str_acc: &'a mut StrAccum,
+        counts_100k_mq20: &'a mut [u32],
+        counts_100k_mq30: &'a mut [u32],
+        counts_25k_all: &'a mut [u32],
+        total_cnv_anchors: &'a mut u64,
+    }
+
+    let mut reduce_hic_chunk = |cr: HicChunkResult, st: &mut ReduceState<'_>| -> Result<()> {
+        total_pairs += cr.total_pairs;
+        mapped_pairs += cr.mapped_pairs;
+        adapter_trimmed += cr.adapter_trimmed;
+        polyg_trimmed += cr.polyg_trimmed;
+        st.hic_qc.merge_raw(&cr.hic_qc);
+        st.microbial_acc.merge_from(cr.microbial_acc);
+
+        for (cid, sp_key) in cr.spikein_hits {
+            let sp = didx.get_str(chroms[cid as usize].canonical_name);
+            let acc = if let Some(existing) = st.native_spikein.get_mut(sp) {
+                existing
+            } else {
+                st.native_spikein.entry(sp.to_owned()).or_default()
+            };
+            acc.mapped_pairs += 1;
+            if cfg.enable_dedup {
+                acc.unique_keys.insert(sp_key);
+            }
+        }
+
+        // Single-end unligated linear nuclear reads (empty in PE mode): dedup into CNV/sex bins + DepMap SNPs
+        if !cr.se_linear_reads.is_empty() {
+            let need_se_sites = !cr.se_site_events.is_empty();
+            let mut se_kept: Vec<bool> = if need_se_sites {
+                vec![false; cr.se_linear_reads.len()]
+            } else {
+                Vec::new()
+            };
+            for (si, lr) in cr.se_linear_reads.iter().enumerate() {
+                let pass = !cfg.enable_dedup || st.se_linear_gate.check_and_insert_key(lr.dedup_key);
+                if pass {
+                    if need_se_sites {
+                        se_kept[si] = true;
+                    }
+                    let cidx = lr.chrom_id as usize;
+                    if cidx < n_chroms && lr.end > lr.start && chroms[cidx].is_primary_nuclear() {
+                        let mid = lr.start + (lr.end - lr.start) / 2;
+                        let (off100, cnt100) = chrom_100k_off[cidx];
+                        if cnt100 > 0 {
+                            let bi = (mid / 100_000) as usize;
+                            if bi < cnt100 {
+                                st.counts_100k_mq20[off100 + bi] =
+                                    st.counts_100k_mq20[off100 + bi].saturating_add(1);
+                                if lr.mapq >= 30 {
+                                    st.counts_100k_mq30[off100 + bi] =
+                                        st.counts_100k_mq30[off100 + bi].saturating_add(1);
+                                }
+                            }
+                        }
+                        let (off25, cnt25) = chrom_25k_off[cidx];
+                        if cnt25 > 0 {
+                            let bi = (mid / 25_000) as usize;
+                            if bi < cnt25 {
+                                st.counts_25k_all[off25 + bi] =
+                                    st.counts_25k_all[off25 + bi].saturating_add(1);
+                            }
+                        }
+                        *st.total_cnv_anchors += 1;
+                    }
+                }
+            }
+            if need_se_sites {
+                for ev in cr.se_site_events {
+                    if se_kept[ev.frag_local_idx as usize] {
+                        let sc = &mut st.site_counts[ev.site_idx as usize];
+                        match (ev.is_alt, ev.is_rc) {
+                            (false, false) => sc.ref_fwd = sc.ref_fwd.saturating_add(1),
+                            (false, true) => sc.ref_rev = sc.ref_rev.saturating_add(1),
+                            (true, false) => sc.alt_fwd = sc.alt_fwd.saturating_add(1),
+                            (true, true) => sc.alt_rev = sc.alt_rev.saturating_add(1),
+                        }
+                        if ev.wasp_pass {
+                            if ev.is_alt {
+                                sc.wasp_alt = sc.wasp_alt.saturating_add(1);
+                            } else {
+                                sc.wasp_ref = sc.wasp_ref.saturating_add(1);
+                            }
+                        } else {
+                            sc.wasp_dropped = sc.wasp_dropped.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        let need_gate_mask = !cr.site_events.is_empty()
+            || !cr.var_events.is_empty()
+            || !cr.str_events.is_empty();
+        let mut kept_pos: Vec<u32> = if need_gate_mask {
+            vec![u32::MAX; cr.contacts.len()]
+        } else {
+            Vec::new()
+        };
+
+        for (ci, (contact, is_primary)) in cr.contacts.into_iter().enumerate() {
+            if need_gate_mask && is_primary {
+                let pass = !cfg.enable_dedup || st.pass1_gate.check_and_insert(&contact);
+                if pass {
+                    kept_pos[ci] = contact.pos1;
+                }
+            }
+            st.sorter.push(contact)?;
+        }
+
+        if !cr.site_events.is_empty() {
+            for ev in cr.site_events {
+                if kept_pos[ev.frag_local_idx as usize] != u32::MAX {
+                    let sc = &mut st.site_counts[ev.site_idx as usize];
+                    match (ev.is_alt, ev.is_rc) {
+                        (false, false) => sc.ref_fwd = sc.ref_fwd.saturating_add(1),
+                        (false, true) => sc.ref_rev = sc.ref_rev.saturating_add(1),
+                        (true, false) => sc.alt_fwd = sc.alt_fwd.saturating_add(1),
+                        (true, true) => sc.alt_rev = sc.alt_rev.saturating_add(1),
+                    }
+                    if ev.wasp_pass {
+                        if ev.is_alt {
+                            sc.wasp_alt = sc.wasp_alt.saturating_add(1);
+                        } else {
+                            sc.wasp_ref = sc.wasp_ref.saturating_add(1);
+                        }
+                    } else {
+                        sc.wasp_dropped = sc.wasp_dropped.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if !cr.var_events.is_empty() {
+            if let Some(vt) = var_target_opt.as_ref() {
+                for ev in &cr.var_events {
+                    let fs = kept_pos[ev.frag_local_idx as usize];
+                    if fs != u32::MAX {
+                        let is_hs = vt.hotspot_at(ev.chrom_id, ev.pos_0based).is_some();
+                        st.var_pileup.observe(ev, fs, is_hs);
+                    }
+                }
+            }
+        }
+        if !cr.str_events.is_empty() {
+            for se in cr.str_events {
+                if kept_pos[se.contact_local_idx as usize] != u32::MAX {
+                    *st.str_acc.allele_counts[se.locus_idx]
+                        .entry(se.allele_code)
+                        .or_insert(0) += 1;
+                    if se.max_len > st.str_acc.max_frag_len[se.locus_idx] {
+                        st.str_acc.max_frag_len[se.locus_idx] = se.max_len;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let mut io_err: Option<DrongoError> = None;
+    let mut merge_err: Option<DrongoError> = None;
+
+    if is_single_end {
+        // Double-buffered single-end FASTQ reader -> Rayon parallel chimeric alignment -> deterministic reduce
+        let mut reader = FastqReader::open(&cfg.r1, cfg.umi_mode)?;
+        let mut pool_a: Vec<QualFastqChunk> = (0..wave_chunks)
+            .map(|_| QualFastqChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
+            .collect();
+        let mut global_read_cursor = 0u64;
+
+        let w0_cap = 3.min(wave_chunks);
+        let mut w0_len = 0usize;
+        for slot in pool_a.iter_mut().take(w0_cap) {
+            if !reader.fill_chunk(slot, DEFAULT_CHUNK_SIZE)? {
+                break;
+            }
+            w0_len += 1;
+        }
+        let mut w0_bases: Vec<u64> = Vec::with_capacity(w0_len);
+        for slot in &pool_a[..w0_len] {
+            w0_bases.push(global_read_cursor);
+            global_read_cursor += slot.len() as u64;
+        }
+        let adp = if cfg.enable_adapter_trim && w0_len > 0 {
+            probe_adapter_profile_single(&pool_a[..w0_len])
+        } else {
+            drongo_align::chromatin_default_profile()
+        };
+
+        let pool_b: Vec<QualFastqChunk> = (0..wave_chunks)
+            .map(|_| QualFastqChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
+            .collect();
+        let pool_c: Vec<QualFastqChunk> = (0..wave_chunks)
+            .map(|_| QualFastqChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
+            .collect();
+        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<QualFastqChunk>>(3);
+        let (work_tx, work_rx) = mpsc::sync_channel::<
+            std::result::Result<(Vec<QualFastqChunk>, Vec<u64>), genomics_core::CoreError>,
+        >(3);
+        let _ = free_tx.send(pool_b);
+        let _ = free_tx.send(pool_c);
+
+        let align_hic_wave_se = |chunks: &[QualFastqChunk], bases: &[u64]| -> Vec<HicChunkResult> {
+            let mut tasks: Vec<(usize, usize, usize, u64)> = Vec::with_capacity(chunks.len() * 16);
+            for (ci, ch) in chunks.iter().enumerate() {
+                let len = ch.len();
+                let base = bases[ci];
+                let mut s = 0usize;
+                while s < len {
+                    let e = (s + HIC_SUB_CHUNK).min(len);
+                    tasks.push((ci, s, e, base));
+                    s = e;
+                }
+            }
+            tasks
+                .into_par_iter()
+                .map_init(
+                    || {
+                        (
+                            HicAlignScratch::new(),
+                            AlignScratch::new(),
+                            Vec::with_capacity(256),
+                            Vec::with_capacity(8),
+                            Vec::with_capacity(8),
+                            StrAccum::new(str_idx.loci.len()),
+                        )
+                    },
+                    |(hic_sc, wasp_sc, var_ref_buf, ev1, ev2, tmp_str), (ci, s, e, base)| {
+                        process_hic_subchunk_se(
+                            &chunks[ci],
+                            s,
+                            e,
+                            base,
+                            didx,
+                            &adp,
+                            cfg,
+                            tracked_opt.as_ref(),
+                            var_target_opt.as_ref(),
+                            microbial_screen_opt,
+                            &str_idx,
+                            num_taxa,
+                            hic_sc,
+                            wasp_sc,
+                            var_ref_buf,
+                            ev1,
+                            ev2,
+                            tmp_str,
+                        )
+                    },
+                )
+                .collect()
+        };
+
+        std::thread::scope(|s| {
+            let reader_handle = s.spawn(move || {
+                while let Ok(mut buf) = free_rx.recv() {
+                    let mut filled = 0usize;
+                    let mut read_err: Option<genomics_core::CoreError> = None;
+                    for slot in &mut buf {
+                        match reader.fill_chunk(slot, DEFAULT_CHUNK_SIZE) {
+                            Ok(true) => filled += 1,
+                            Ok(false) => break,
+                            Err(e) => {
+                                read_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = read_err {
+                        let _ = work_tx.send(Err(e));
+                        break;
+                    }
+                    if filled == 0 {
+                        break;
+                    }
+                    let mut bases = Vec::with_capacity(filled);
+                    for slot in &buf[..filled] {
+                        bases.push(global_read_cursor);
+                        global_read_cursor += slot.len() as u64;
+                    }
+                    if work_tx.send(Ok((buf, bases))).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut rstate = ReduceState {
+                sorter: &mut sorter,
+                pass1_gate: &mut pass1_gate,
+                se_linear_gate: &mut se_linear_gate,
+                hic_qc: &mut hic_qc,
+                native_spikein: &mut native_spikein,
+                site_counts: &mut site_counts,
+                var_pileup: &mut var_pileup,
+                microbial_acc: &mut microbial_acc,
+                str_acc: &mut str_acc,
+                counts_100k_mq20: &mut counts_100k_mq20,
+                counts_100k_mq30: &mut counts_100k_mq30,
+                counts_25k_all: &mut counts_25k_all,
+                total_cnv_anchors: &mut total_cnv_anchors,
+            };
+
+            if use_merge_thread {
+                let (merge_tx, merge_rx) = mpsc::sync_channel::<Vec<HicChunkResult>>(2);
+                let reduce_ref = &mut reduce_hic_chunk;
+                let merge_handle = s.spawn(move || -> Option<DrongoError> {
+                    while let Ok(wave_res) = merge_rx.recv() {
+                        for cr in wave_res {
+                            if let Err(e) = reduce_ref(cr, &mut rstate) {
+                                return Some(e);
+                            }
+                        }
+                    }
+                    None
+                });
+
+                if w0_len > 0 {
+                    let results = align_hic_wave_se(&pool_a[..w0_len], &w0_bases[..w0_len]);
+                    let _ = merge_tx.send(results);
+                }
+                let _ = free_tx.send(pool_a);
+
+                while let Ok(msg) = work_rx.recv() {
+                    match msg {
+                        Ok((buf, bases)) => {
+                            let filled = bases.len();
+                            let results = align_hic_wave_se(&buf[..filled], &bases[..filled]);
+                            if merge_tx.send(results).is_err() {
+                                break;
+                            }
+                            let _ = free_tx.send(buf);
+                        }
+                        Err(e) => {
+                            io_err = Some(e.into());
+                            break;
+                        }
+                    }
+                }
+                drop(free_tx);
+                drop(merge_tx);
+                let _ = reader_handle.join();
+                merge_err = merge_handle.join().expect("Hi-C SE merge thread panicked");
+            } else {
+                if w0_len > 0 {
+                    for cr in align_hic_wave_se(&pool_a[..w0_len], &w0_bases[..w0_len]) {
+                        if let Err(e) = reduce_hic_chunk(cr, &mut rstate) {
+                            io_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                let _ = free_tx.send(pool_a);
+
+                if io_err.is_none() {
+                    while let Ok(msg) = work_rx.recv() {
+                        match msg {
+                            Ok((buf, bases)) => {
+                                let filled = bases.len();
+                                for cr in align_hic_wave_se(&buf[..filled], &bases[..filled]) {
+                                    if let Err(e) = reduce_hic_chunk(cr, &mut rstate) {
+                                        io_err = Some(e);
+                                        break;
+                                    }
+                                }
+                                if io_err.is_some() {
+                                    break;
+                                }
+                                let _ = free_tx.send(buf);
+                            }
+                            Err(e) => {
+                                io_err = Some(e.into());
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(free_tx);
+                let _ = reader_handle.join();
+            }
+        });
+    } else {
+        // Double-buffered paired-end FASTQ reader -> Rayon parallel chimeric alignment -> deterministic reduce
+        let mut reader = if cfg.interleaved {
+            PairedFastqReader::open_interleaved(&cfg.r1, cfg.umi_mode)?
+        } else {
+            PairedFastqReader::open_separate(
+                &cfg.r1,
+                cfg.r2.as_ref().expect("r2 checked"),
+                cfg.umi_mode,
+            )?
+        };
+        let mut pool_a: Vec<PairedQualChunk> = (0..wave_chunks)
+            .map(|_| PairedQualChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
+            .collect();
+        let mut chunk_id = 0u64;
+        let mut global_pair_cursor = 0u64;
+
+        // Wave-0: synchronous load of up to 3 chunks for deterministic adapter/poly-G profiling
+        let w0_cap = 3.min(wave_chunks);
+        let w0_len = reader.fill_wave(&mut pool_a[..w0_cap], &mut chunk_id, DEFAULT_CHUNK_SIZE)?;
+        let mut w0_bases: Vec<u64> = Vec::with_capacity(w0_len);
+        for slot in &pool_a[..w0_len] {
+            w0_bases.push(global_pair_cursor);
+            global_pair_cursor += slot.len() as u64;
+        }
+        let adp = if cfg.enable_adapter_trim && w0_len > 0 {
+            probe_adapter_profile_paired(&pool_a[..w0_len])
+        } else {
+            drongo_align::chromatin_default_profile()
+        };
+
+        let pool_b: Vec<PairedQualChunk> = (0..wave_chunks)
+            .map(|_| PairedQualChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
+            .collect();
+        let pool_c: Vec<PairedQualChunk> = (0..wave_chunks)
+            .map(|_| PairedQualChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
+            .collect();
+        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<PairedQualChunk>>(3);
+        let (work_tx, work_rx) = mpsc::sync_channel::<
+            std::result::Result<(Vec<PairedQualChunk>, Vec<u64>), genomics_core::CoreError>,
+        >(3);
+        let _ = free_tx.send(pool_b);
+        let _ = free_tx.send(pool_c);
+
+        let align_hic_wave = |chunks: &[PairedQualChunk], bases: &[u64]| -> Vec<HicChunkResult> {
+            let mut tasks: Vec<(usize, usize, usize, u64)> = Vec::with_capacity(chunks.len() * 16);
+            for (ci, ch) in chunks.iter().enumerate() {
+                let len = ch.len();
+                let base = bases[ci];
+                let mut s = 0usize;
+                while s < len {
+                    let e = (s + HIC_SUB_CHUNK).min(len);
+                    tasks.push((ci, s, e, base));
+                    s = e;
+                }
+            }
+            tasks
+                .into_par_iter()
+                .map_init(
+                    || {
+                        (
+                            HicAlignScratch::new(),
+                            AlignScratch::new(),
+                            Vec::with_capacity(256),
+                            Vec::with_capacity(8),
+                            Vec::with_capacity(8),
+                            StrAccum::new(str_idx.loci.len()),
+                        )
+                    },
+                    |(hic_sc, wasp_sc, var_ref_buf, ev1, ev2, tmp_str), (ci, s, e, base)| {
+                        process_hic_subchunk(
+                            &chunks[ci],
+                            s,
+                            e,
+                            base,
+                            didx,
+                            &adp,
+                            cfg,
+                            tracked_opt.as_ref(),
+                            var_target_opt.as_ref(),
+                            microbial_screen_opt,
+                            &str_idx,
+                            num_taxa,
+                            hic_sc,
+                            wasp_sc,
+                            var_ref_buf,
+                            ev1,
+                            ev2,
+                            tmp_str,
+                        )
+                    },
+                )
+                .collect()
+        };
+
+        std::thread::scope(|s| {
+            let reader_handle = s.spawn(move || {
+                while let Ok(mut buf) = free_rx.recv() {
+                    match reader.fill_wave(&mut buf, &mut chunk_id, DEFAULT_CHUNK_SIZE) {
+                        Ok(0) => break,
+                        Ok(filled) => {
+                            let mut bases = Vec::with_capacity(filled);
+                            for slot in &buf[..filled] {
+                                bases.push(global_pair_cursor);
+                                global_pair_cursor += slot.len() as u64;
+                            }
+                            if work_tx.send(Ok((buf, bases))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = work_tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let mut rstate = ReduceState {
+                sorter: &mut sorter,
+                pass1_gate: &mut pass1_gate,
+                se_linear_gate: &mut se_linear_gate,
+                hic_qc: &mut hic_qc,
+                native_spikein: &mut native_spikein,
+                site_counts: &mut site_counts,
+                var_pileup: &mut var_pileup,
+                microbial_acc: &mut microbial_acc,
+                str_acc: &mut str_acc,
+                counts_100k_mq20: &mut counts_100k_mq20,
+                counts_100k_mq30: &mut counts_100k_mq30,
+                counts_25k_all: &mut counts_25k_all,
+                total_cnv_anchors: &mut total_cnv_anchors,
+            };
+
+            if use_merge_thread {
+                let (merge_tx, merge_rx) = mpsc::sync_channel::<Vec<HicChunkResult>>(2);
+                let reduce_ref = &mut reduce_hic_chunk;
+                let merge_handle = s.spawn(move || -> Option<DrongoError> {
+                    while let Ok(wave_res) = merge_rx.recv() {
+                        for cr in wave_res {
+                            if let Err(e) = reduce_ref(cr, &mut rstate) {
+                                return Some(e);
+                            }
+                        }
+                    }
+                    None
+                });
+
+                if w0_len > 0 {
+                    let results = align_hic_wave(&pool_a[..w0_len], &w0_bases[..w0_len]);
+                    let _ = merge_tx.send(results);
+                }
+                let _ = free_tx.send(pool_a);
+
+                while let Ok(msg) = work_rx.recv() {
+                    match msg {
+                        Ok((buf, bases)) => {
+                            let filled = bases.len();
+                            let results = align_hic_wave(&buf[..filled], &bases[..filled]);
+                            if merge_tx.send(results).is_err() {
+                                break;
+                            }
+                            let _ = free_tx.send(buf);
+                        }
+                        Err(e) => {
+                            io_err = Some(e.into());
+                            break;
+                        }
+                    }
+                }
+                drop(free_tx);
+                drop(merge_tx);
+                let _ = reader_handle.join();
+                merge_err = merge_handle.join().expect("Hi-C merge thread panicked");
+            } else {
+                if w0_len > 0 {
+                    for cr in align_hic_wave(&pool_a[..w0_len], &w0_bases[..w0_len]) {
+                        if let Err(e) = reduce_hic_chunk(cr, &mut rstate) {
+                            io_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                let _ = free_tx.send(pool_a);
+
+                if io_err.is_none() {
+                    while let Ok(msg) = work_rx.recv() {
+                        match msg {
+                            Ok((buf, bases)) => {
+                                let filled = bases.len();
+                                for cr in align_hic_wave(&buf[..filled], &bases[..filled]) {
+                                    if let Err(e) = reduce_hic_chunk(cr, &mut rstate) {
+                                        io_err = Some(e);
+                                        break;
+                                    }
+                                }
+                                if io_err.is_some() {
+                                    break;
+                                }
+                                let _ = free_tx.send(buf);
+                            }
+                            Err(e) => {
+                                io_err = Some(e.into());
+                                break;
+                            }
+                        }
+                    }
+                }
+                drop(free_tx);
+                let _ = reader_handle.join();
+            }
+        });
+    }
+    if let Some(e) = io_err.or(merge_err) {
+        return Err(e);
+    }
+
+    // Reclaim Pass-1 exact gates and variant singleton tables before sort/dedup stream!
+    drop(pass1_gate);
+    drop(se_linear_gate);
+    var_pileup.drop_singletons();
 
     let materialize_1d_frags =
         cfg.assay == AssayPreset::HiChip || cfg.emit_bigwig || cfg.emit_bedgraph;
@@ -1067,12 +1675,20 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
 
         let clen1 = chroms[c.chrom1 as usize].length;
         let clen2 = chroms[c.chrom2 as usize].length;
-        if c.is_short_fr() && c.is_cis() {
+        let se_junction_coords = is_single_end && cfg.se_pair_pos == SePairPosMode::Junction;
+        if c.is_short_fr() && c.is_cis() && !se_junction_coords {
             let s = c.pos1.min(clen1.saturating_sub(1));
             let e = c.pos2.saturating_add(1).min(clen1);
             observe_anchor(c.chrom1, s, e, c.mapq1.min(c.mapq2), false, true);
         } else {
-            let (s1, e1) = if !c.strand1_rc() {
+            // In PE / SE-Outer mode, `pos` is the outer 5' end (`+` extends right, `-` extends left).
+            // In SE-Junction mode, `pos` is the inner junction (`+` extends left, `-` extends right).
+            let extend_right1 = if se_junction_coords {
+                c.strand1_rc()
+            } else {
+                !c.strand1_rc()
+            };
+            let (s1, e1) = if extend_right1 {
                 (c.pos1, c.pos1.saturating_add(150).min(clen1))
             } else {
                 (
@@ -1082,7 +1698,12 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
             };
             observe_anchor(c.chrom1, s1, e1, c.mapq1, c.strand1_rc(), false);
 
-            let (s2, e2) = if !c.strand2_rc() {
+            let extend_right2 = if se_junction_coords {
+                c.strand2_rc()
+            } else {
+                !c.strand2_rc()
+            };
+            let (s2, e2) = if extend_right2 {
                 (c.pos2, c.pos2.saturating_add(150).min(clen2))
             } else {
                 (
@@ -1366,6 +1987,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     write_trans_hubs_tsv(&cfg.out_prefix, &trans_hubs)?;
 
     // Phase 3: Accessible-region / hotspot variants
+    let var_cfg = VariantCallConfig::for_platform(cfg.platform);
     let variants = if let Some(ref vt) = var_target_opt {
         let calls = if materialize_1d_frags {
             call_accessible_variants(
@@ -1375,7 +1997,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
                 &anchor_frags,
                 active_windows,
                 window_label,
-                &VariantCallConfig::default(),
+                &var_cfg,
             )
         } else {
             call_accessible_variants_with_streaming_dp(
@@ -1386,7 +2008,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
                 &streaming_var_dp,
                 active_windows,
                 window_label,
-                &VariantCallConfig::default(),
+                &var_cfg,
             )
         };
         write_variant_outputs(&cfg.out_prefix, &cfg.sample_name, didx, &calls)?;
@@ -1918,5 +2540,141 @@ mod tests {
             "overlapping short FR Hi-C mates must collapse to 1 variant obs, got {out:?}"
         );
         assert_eq!(out[0].pos_0based, 1_050);
+    }
+
+    #[test]
+    fn test_ultima_se_microc_pipeline_e2e_dedup_and_determinism() {
+        use drongo_align::{SePairPosMode, SequencingPlatform};
+        use drongo_index::{build_didx_from_files, IndexBuildConfig, MmapDidx};
+        use drongo_index::seq::{mix64, revcomp};
+        use flate2::read::MultiGzDecoder;
+        use std::fs::File;
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("ultima_e2e.fa");
+        let didx_path = dir.path().join("ultima_e2e.didx");
+        let fq_path = dir.path().join("ultima_se.fq");
+
+        let make_seq = |seed: u64, len: usize| -> Vec<u8> {
+            let bases = *b"ACGT";
+            let mut st = seed;
+            (0..len)
+                .map(|_| {
+                    st = mix64(st);
+                    bases[(st & 3) as usize]
+                })
+                .collect()
+        };
+        let chr1 = make_seq(0x1111_2222_3333_4444, 150_000);
+        let chr2 = make_seq(0x5555_6666_7777_8888, 150_000);
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&chr1).unwrap();
+            writeln!(f).unwrap();
+            writeln!(f, ">chr2").unwrap();
+            f.write_all(&chr2).unwrap();
+            writeln!(f).unwrap();
+        }
+        build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &IndexBuildConfig {
+                embed_grch38_metadata: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+
+        // Build synthetic Ultima SE Micro-C FASTQ:
+        // - 20 unique trans ligation reads + 20 RC PCR duplicates (different 3' read-length caps -> must dedup in Junction mode!)
+        // - 10 unique cis long-range reads (chr1:10k..10.07k + chr1:90k..90.07k)
+        // - 15 unligated linear single-segment reads
+        {
+            let mut f = File::create(&fq_path).unwrap();
+            let mut rid = 0usize;
+            let mut emit = |seq: &[u8]| {
+                rid += 1;
+                let qual = vec![b'I'; seq.len()];
+                writeln!(f, "@UG_{rid}").unwrap();
+                f.write_all(seq).unwrap();
+                writeln!(f, "\n+").unwrap();
+                f.write_all(&qual).unwrap();
+                writeln!(f).unwrap();
+            };
+
+            for k in 0..20usize {
+                let p1 = 5_000 + k * 500;
+                let p2 = 10_000 + k * 500;
+                let mut fwd = Vec::with_capacity(140);
+                fwd.extend_from_slice(&chr1[p1..p1 + 70]);
+                fwd.extend_from_slice(&chr2[p2..p2 + 70]);
+                emit(&fwd);
+                // RC duplicate with 15 bp shorter outer 3' end (simulating variable Ultima read length!)
+                let mut rc_dup = Vec::with_capacity(125);
+                rc_dup.extend_from_slice(&revcomp(&chr2[p2..p2 + 70]));
+                rc_dup.extend_from_slice(&revcomp(&chr1[p1 + 15..p1 + 70]));
+                emit(&rc_dup);
+            }
+            for k in 0..10usize {
+                let p1 = 30_000 + k * 500;
+                let p2 = 90_000 + k * 500;
+                let mut cis = Vec::with_capacity(140);
+                cis.extend_from_slice(&chr1[p1..p1 + 70]);
+                cis.extend_from_slice(&chr1[p2..p2 + 70]);
+                emit(&cis);
+            }
+            for k in 0..15usize {
+                let p = 110_000 + k * 400;
+                emit(&chr1[p..p + 130]);
+            }
+        }
+
+        let run_once = |prefix: &str, threads: usize| -> (ProfileOutputs, Vec<u8>) {
+            let out_p = dir.path().join(prefix);
+            let mut cfg = ProfileConfig::for_assay(
+                fq_path.clone(),
+                None,
+                out_p.clone(),
+                AssayPreset::MicroC,
+            );
+            cfg.apply_platform(SequencingPlatform::Ultima);
+            cfg.se_pair_pos = SePairPosMode::Junction;
+            cfg.enable_builtin_qc = false;
+            cfg.emit_cnv = false;
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let res = pool.install(|| run_hic_profile(&didx, &cfg).unwrap());
+            let mut gz = MultiGzDecoder::new(
+                File::open(format!("{}.pairs.gz", out_p.display())).unwrap(),
+            );
+            let mut pairs_txt = Vec::new();
+            gz.read_to_end(&mut pairs_txt).unwrap();
+            (res, pairs_txt)
+        };
+
+        let (res1, pairs1) = run_once("se_t1", 1);
+        let (_res4, pairs4) = run_once("se_t4", 4);
+
+        let hqc = res1.hic_qc.as_ref().unwrap();
+        assert_eq!(hqc.accum.total_pairs, 65);
+        assert_eq!(
+            hqc.accum.unique_contacts, 30,
+            "20 trans (+20 variable-length RC dups collapsed!) + 10 cis = 30 unique contacts, got {}",
+            hqc.accum.unique_contacts
+        );
+        assert_eq!(hqc.accum.trans_contacts, 20);
+        assert_eq!(hqc.accum.cis_contacts, 10);
+        assert_eq!(res1.pairs_written, 30);
+        assert_eq!(
+            pairs1, pairs4,
+            "SE Ultima Micro-C .pairs.gz must be byte-for-bit identical between -t 1 and -t 4!"
+        );
     }
 }

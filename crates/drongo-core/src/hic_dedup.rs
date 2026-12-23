@@ -656,24 +656,24 @@ pub struct Pass1ExactPairGate {
 
 impl Pass1ExactPairGate {
     pub fn new() -> Self {
+        Self::with_max_exact(16_000_000)
+    }
+
+    /// Create a gate with a custom exact-set spill threshold before transitioning to a
+    /// fixed 64 MiB blocked Bloom filter.
+    pub fn with_max_exact(max_exact: u64) -> Self {
         Self {
             shards: (0..256).map(|_| FxHashSet::default()).collect(),
             bloom: None,
             exact_count: 0,
-            max_exact: 16_000_000,
+            max_exact: max_exact.max(1),
         }
     }
 
-    /// Returns `true` if this exact 5' contact key has NOT been seen yet (keep Pass-1 base obs).
-    pub fn check_and_insert(&mut self, c: &HicContact) -> bool {
-        let key = drongo_index::seq::mix64(
-            ((c.chrom1 as u64) << 48)
-                ^ ((c.chrom2 as u64) << 32)
-                ^ ((c.pos1 as u64) << 16)
-                ^ (c.pos2 as u64)
-                ^ ((c.strands_2b() as u64) << 62)
-                ^ (c.umi_hash32 as u64),
-        );
+    /// Returns `true` if `key` has NOT been seen yet, inserting it into the 256-way sharded
+    /// exact set or fixed 64 MiB blocked Bloom filter after `max_exact` unique entries.
+    pub fn check_and_insert_key(&mut self, key: u64) -> bool {
+        let key = drongo_index::seq::mix64(key);
         if let Some(ref mut bl) = self.bloom {
             let mask_w = (bl.len() as u64) - 1;
             let idx = (key & mask_w) as usize;
@@ -710,6 +710,17 @@ impl Pass1ExactPairGate {
             }
         }
         is_new
+    }
+
+    /// Returns `true` if this exact 5' contact key has NOT been seen yet (keep Pass-1 base obs).
+    pub fn check_and_insert(&mut self, c: &HicContact) -> bool {
+        let raw_key = ((c.chrom1 as u64) << 48)
+            ^ ((c.chrom2 as u64) << 32)
+            ^ ((c.pos1 as u64) << 16)
+            ^ (c.pos2 as u64)
+            ^ ((c.strands_2b() as u64) << 62)
+            ^ (c.umi_hash32 as u64);
+        self.check_and_insert_key(raw_key)
     }
 }
 
@@ -852,6 +863,41 @@ mod tests {
                 assert!(k >= *pk, "out-of-order .pairs line: {k:?} < {pk:?}");
             }
             prev_key = Some(k);
+        }
+    }
+
+    #[test]
+    fn test_pass1_exact_pair_gate_check_and_insert_key_and_bloom_spill() {
+        let mut gate = Pass1ExactPairGate::with_max_exact(64);
+        assert!(gate.bloom.is_none());
+
+        // Exact phase: first insertion succeeds, immediate duplicate rejected.
+        for k in 0..63u64 {
+            assert!(gate.check_and_insert_key(k), "key {k} should be new");
+            assert!(!gate.check_and_insert_key(k), "key {k} should be deduped");
+        }
+        assert!(gate.bloom.is_none(), "should remain exact before threshold");
+
+        // 64th distinct key triggers fixed-RAM Bloom spill and drains exact shards.
+        assert!(gate.check_and_insert_key(63));
+        assert!(gate.bloom.is_some(), "expected transition to Bloom filter");
+        assert!(gate.shards.is_empty(), "exact shards should be drained on spill");
+
+        // Zero false negatives for all pre-spill keys migrated into the Bloom filter.
+        for k in 0..64u64 {
+            assert!(
+                !gate.check_and_insert_key(k),
+                "migrated key {k} must still be detected as duplicate after spill"
+            );
+        }
+
+        // Post-spill new keys are accepted once and rejected on repeat.
+        for k in 1000..1128u64 {
+            assert!(gate.check_and_insert_key(k), "post-spill key {k} should be new");
+            assert!(
+                !gate.check_and_insert_key(k),
+                "post-spill key {k} should be deduped on repeat"
+            );
         }
     }
 }
