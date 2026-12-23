@@ -28,9 +28,9 @@ use crate::fingerprint::{
 };
 use crate::hic_dedup::{
     merge_anchor_allele, HicContact, HicContactSorter, HicWobbleDeduper, PairsGzWriter,
-    Pass1ExactPairGate, ALLELE_NONE,
+    PairsShardWriter, Pass1ExactPairGate, ALLELE_NONE,
 };
-use crate::hic_qc::{write_hic_qc_reports, HicQcAccum, HicQcReport};
+use crate::hic_qc::{write_hic_qc_reports, BaitIntervalIndex, HicQcAccum, HicQcReport};
 use crate::hic_sv::{write_trans_hubs_tsv, TransSvMatrix};
 use crate::microbial::{
     build_microbial_screen, builtin_microbial_panel, builtin_microbial_screen, summarize_microbial,
@@ -867,6 +867,10 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         Some(p) => Some(load_peaks_bed(p, didx)?),
         None => None,
     };
+    let bait_idx = match cfg.bait_bed.as_deref() {
+        Some(p) => Some(BaitIntervalIndex::load(p, didx, cfg.bait_pad)?),
+        None => None,
+    };
 
     let ann_opt = match cfg.ann_db.as_deref() {
         Some(p) => Some(MmapAnn::open(p)?),
@@ -920,8 +924,9 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     let str_idx = StrProfilerIndex::from_didx(didx);
 
     let n_threads = rayon::current_num_threads().max(1);
-    // 4 chunks/wave * 16 sub-chunks = 64 Rayon tasks/wave; triple-buffered (3 x 4 = 12 chunks, 2.7x less RAM than 2 x 16!)
-    let wave_chunks = 4usize;
+    // Scale chunks/wave with thread count (`4` on <=16 cores = 64 tasks/wave; `16` on 64 cores = 256 tasks/wave)
+    // so high-core hosts (e.g. 64-vCPU Graviton4) maintain ~4 balanced 512-read sub-chunks per core per wave.
+    let wave_chunks = (n_threads / 4).clamp(4, 16);
     let use_merge_thread = n_threads > 1;
     let store_umis = cfg.umi_mode != UmiMode::None;
 
@@ -1145,8 +1150,20 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     let mut merge_err: Option<DrongoError> = None;
 
     if is_single_end {
-        // Double-buffered single-end FASTQ reader -> Rayon parallel chimeric alignment -> deterministic reduce
-        let mut reader = FastqReader::open(&cfg.r1, cfg.umi_mode)?;
+        // Single-end FASTQ reader (parallel multi-lane decompression when 2..=8 lanes are passed,
+        // drained in strict deterministic round-robin chunk order so `-t 1 == -t 64` is bit-identical)
+        // -> Rayon parallel chimeric alignment -> deterministic reduce.
+        let se_lane_paths = genomics_core::io::fastq::split_lane_paths(&cfg.r1);
+        let use_parallel_lanes = se_lane_paths.len() > 1 && se_lane_paths.len() <= 8;
+        let mut lane_readers: Vec<FastqReader> = if use_parallel_lanes {
+            let mut v = Vec::with_capacity(se_lane_paths.len());
+            for lp in &se_lane_paths {
+                v.push(FastqReader::open(lp, cfg.umi_mode)?);
+            }
+            v
+        } else {
+            vec![FastqReader::open(&cfg.r1, cfg.umi_mode)?]
+        };
         let mut pool_a: Vec<QualFastqChunk> = (0..wave_chunks)
             .map(|_| QualFastqChunk::with_capacity(DEFAULT_CHUNK_SIZE, store_umis))
             .collect();
@@ -1154,8 +1171,22 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
 
         let w0_cap = 3.min(wave_chunks);
         let mut w0_len = 0usize;
+        let mut rr_lane = 0usize;
         for slot in pool_a.iter_mut().take(w0_cap) {
-            if !reader.fill_chunk(slot, DEFAULT_CHUNK_SIZE)? {
+            let mut got = false;
+            while !lane_readers.is_empty() {
+                if rr_lane >= lane_readers.len() {
+                    rr_lane = 0;
+                }
+                if lane_readers[rr_lane].fill_chunk(slot, DEFAULT_CHUNK_SIZE)? {
+                    rr_lane = (rr_lane + 1) % lane_readers.len();
+                    got = true;
+                    break;
+                } else {
+                    lane_readers.remove(rr_lane);
+                }
+            }
+            if !got {
                 break;
             }
             w0_len += 1;
@@ -1237,34 +1268,134 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
 
         std::thread::scope(|s| {
             let reader_handle = s.spawn(move || {
-                while let Ok(mut buf) = free_rx.recv() {
-                    let mut filled = 0usize;
-                    let mut read_err: Option<genomics_core::CoreError> = None;
-                    for slot in &mut buf {
-                        match reader.fill_chunk(slot, DEFAULT_CHUNK_SIZE) {
-                            Ok(true) => filled += 1,
-                            Ok(false) => break,
-                            Err(e) => {
-                                read_err = Some(e);
+                if lane_readers.len() <= 1 {
+                    let Some(mut reader) = lane_readers.pop() else {
+                        return;
+                    };
+                    while let Ok(mut buf) = free_rx.recv() {
+                        let mut filled = 0usize;
+                        let mut read_err: Option<genomics_core::CoreError> = None;
+                        for slot in &mut buf {
+                            match reader.fill_chunk(slot, DEFAULT_CHUNK_SIZE) {
+                                Ok(true) => filled += 1,
+                                Ok(false) => break,
+                                Err(e) => {
+                                    read_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = read_err {
+                            let _ = work_tx.send(Err(e));
+                            break;
+                        }
+                        if filled == 0 {
+                            break;
+                        }
+                        let mut bases = Vec::with_capacity(filled);
+                        for slot in &buf[..filled] {
+                            bases.push(global_read_cursor);
+                            global_read_cursor += slot.len() as u64;
+                        }
+                        if work_tx.send(Ok((buf, bases))).is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    // Multi-lane parallel gzip decompression: 1 dedicated reader thread per active lane,
+                    // merged in strict deterministic round-robin chunk order.
+                    type LaneMsg = std::result::Result<Option<QualFastqChunk>, genomics_core::CoreError>;
+                    std::thread::scope(|lane_scope| {
+                        let mut active_lanes: Vec<(
+                            mpsc::SyncSender<QualFastqChunk>,
+                            mpsc::Receiver<LaneMsg>,
+                        )> = Vec::with_capacity(lane_readers.len());
+                        for mut lr in lane_readers {
+                            let (l_free_tx, l_free_rx) = mpsc::sync_channel::<QualFastqChunk>(4);
+                            let (l_out_tx, l_out_rx) = mpsc::sync_channel::<LaneMsg>(4);
+                            for _ in 0..4 {
+                                let _ = l_free_tx.send(QualFastqChunk::with_capacity(
+                                    DEFAULT_CHUNK_SIZE,
+                                    store_umis,
+                                ));
+                            }
+                            lane_scope.spawn(move || {
+                                while let Ok(mut ch) = l_free_rx.recv() {
+                                    match lr.fill_chunk(&mut ch, DEFAULT_CHUNK_SIZE) {
+                                        Ok(true) => {
+                                            if l_out_tx.send(Ok(Some(ch))).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(false) => {
+                                            let _ = l_out_tx.send(Ok(None));
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            let _ = l_out_tx.send(Err(e));
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                            active_lanes.push((l_free_tx, l_out_rx));
+                        }
+
+                        let mut rr = if active_lanes.is_empty() {
+                            0
+                        } else {
+                            rr_lane % active_lanes.len()
+                        };
+                        while let Ok(mut buf) = free_rx.recv() {
+                            let mut filled = 0usize;
+                            let mut read_err: Option<genomics_core::CoreError> = None;
+                            for slot in &mut buf {
+                                let mut got = false;
+                                while !active_lanes.is_empty() {
+                                    if rr >= active_lanes.len() {
+                                        rr = 0;
+                                    }
+                                    match active_lanes[rr].1.recv() {
+                                        Ok(Ok(Some(mut ch))) => {
+                                            std::mem::swap(slot, &mut ch);
+                                            let _ = active_lanes[rr].0.send(ch);
+                                            rr = (rr + 1) % active_lanes.len();
+                                            got = true;
+                                            break;
+                                        }
+                                        Ok(Ok(None)) | Err(_) => {
+                                            active_lanes.remove(rr);
+                                        }
+                                        Ok(Err(e)) => {
+                                            read_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if read_err.is_some() || !got {
+                                    break;
+                                }
+                                filled += 1;
+                            }
+                            if let Some(e) = read_err {
+                                let _ = work_tx.send(Err(e));
+                                break;
+                            }
+                            if filled == 0 {
+                                break;
+                            }
+                            let mut bases = Vec::with_capacity(filled);
+                            for slot in &buf[..filled] {
+                                bases.push(global_read_cursor);
+                                global_read_cursor += slot.len() as u64;
+                            }
+                            if work_tx.send(Ok((buf, bases))).is_err() {
                                 break;
                             }
                         }
-                    }
-                    if let Some(e) = read_err {
-                        let _ = work_tx.send(Err(e));
-                        break;
-                    }
-                    if filled == 0 {
-                        break;
-                    }
-                    let mut bases = Vec::with_capacity(filled);
-                    for slot in &buf[..filled] {
-                        bases.push(global_read_cursor);
-                        global_read_cursor += slot.len() as u64;
-                    }
-                    if work_tx.send(Ok((buf, bases))).is_err() {
-                        break;
-                    }
+                        // Drop channel endpoints so all lane reader threads exit immediately before scope join.
+                        drop(active_lanes);
+                    });
                 }
             });
 
@@ -1592,97 +1723,99 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     } else {
         Vec::new()
     };
-    let mut streaming_var_dp: Vec<Vec<u32>> = streaming_var_pos
+    let streaming_var_dp: Vec<Vec<u32>> = streaming_var_pos
         .iter()
         .map(|v| vec![0u32; v.len()])
         .collect();
 
-    let mut trans_sv = TransSvMatrix::new(didx);
-    let mut wobble_deduper = HicWobbleDeduper::new(cfg.hic_dedup_wobble);
-    let mut pairs_writer = if cfg.emit_pairs {
-        let pairs_path = PathBuf::from(format!("{}.pairs.gz", cfg.out_prefix.display()));
-        Some(PairsGzWriter::create(
-            &pairs_path,
-            didx,
-            cfg.emit_allele_pairs,
-            cfg.keep_chrm,
-        )?)
+    let trans_sv = TransSvMatrix::new(didx);
+    let chrom_names: Vec<String> = chroms
+        .iter()
+        .map(|c| didx.get_str(c.name).to_owned())
+        .collect();
+    let shard_dir_opt = if cfg.emit_pairs {
+        Some(sorter.ensure_temp_dir()?)
     } else {
         None
     };
+    let se_junction_coords = is_single_end && cfg.se_pair_pos == SePairPosMode::Junction;
+    let total_bins_100k = counts_100k_mq20.len();
+    let total_bins_25k = counts_25k_all.len();
+    let bait_template = bait_idx.as_ref().map(BaitIntervalIndex::spawn_empty_shard);
+    let trans_template = trans_sv.spawn_empty_shard();
 
-    // Streaming sorted k-way merge -> O(1) ±wobble 2D dedup -> .pairs.gz + QC + 1 Mb SV + streaming CNV/sex/var-DP!
-    sorter.finish_sorted_stream(|c| {
-        if cfg.enable_dedup && !wobble_deduper.observe_sorted(&c) {
-            return Ok(());
-        }
-        hic_qc.observe_dedup_contact(&c);
-        trans_sv.observe_contact(&c);
-        if let Some(ref mut pw) = pairs_writer {
-            pw.write_contact(&c)?;
-        }
+    struct Phase2Merged {
+        hic_qc: HicQcAccum,
+        duplicate_contacts: u64,
+        trans_sv: TransSvMatrix,
+        bait_idx: Option<BaitIntervalIndex>,
+        counts_100k_mq20: Vec<u32>,
+        counts_100k_mq30: Vec<u32>,
+        counts_25k_all: Vec<u32>,
+        total_cnv_anchors: u64,
+        streaming_var_dp: Vec<Vec<u32>>,
+    }
+    let merged = std::sync::Mutex::new(Phase2Merged {
+        hic_qc,
+        duplicate_contacts: 0,
+        trans_sv,
+        bait_idx,
+        counts_100k_mq20,
+        counts_100k_mq30,
+        counts_25k_all,
+        total_cnv_anchors,
+        streaming_var_dp,
+    });
 
-        // 1D anchor projection:
-        // - Short linear FR molecules (`is_short_fr`) emit ONE merged interval `[pos1, pos2+1)` (no 2x double-count).
-        // - Ligated contacts emit two 150 bp downstream intervals in 3' strand direction.
-        let mut observe_anchor = |cid: u16, start: u32, end: u32, mapq: u8, is_rc: bool, is_paired: bool| {
-            let cidx = cid as usize;
-            if cidx >= n_chroms || end <= start {
-                return;
-            }
-            if mapq >= 20 && chroms[cidx].is_primary_nuclear() {
-                let mid = start + (end - start) / 2;
-                let (off100, cnt100) = chrom_100k_off[cidx];
-                if cnt100 > 0 {
-                    let bi = (mid / 100_000) as usize;
-                    if bi < cnt100 {
-                        counts_100k_mq20[off100 + bi] =
-                            counts_100k_mq20[off100 + bi].saturating_add(1);
-                        if mapq >= 30 {
-                            counts_100k_mq30[off100 + bi] =
-                                counts_100k_mq30[off100 + bi].saturating_add(1);
-                        }
-                    }
-                }
-                let (off25, cnt25) = chrom_25k_off[cidx];
-                if cnt25 > 0 {
-                    let bi = (mid / 25_000) as usize;
-                    if bi < cnt25 {
-                        counts_25k_all[off25 + bi] =
-                            counts_25k_all[off25 + bi].saturating_add(1);
-                    }
-                }
-                total_cnv_anchors += 1;
+    struct Phase2ShardOut {
+        anchor_frags: Vec<UniqueFragment>,
+        pairs_shard_path: Option<PathBuf>,
+        pairs_written: u64,
+    }
 
-                if !materialize_1d_frags && !streaming_var_pos.is_empty() {
-                    let vp = &streaming_var_pos[cidx];
-                    if !vp.is_empty() {
-                        let mut k = vp.partition_point(|&p| p < start);
-                        while k < vp.len() && vp[k] < end {
-                            streaming_var_dp[cidx][k] = streaming_var_dp[cidx][k].saturating_add(1);
-                            k += 1;
-                        }
-                    }
-                }
-            }
-            if materialize_1d_frags {
-                let rlen = (end - start).min(u16::MAX as u32) as u16;
-                anchor_frags.push(UniqueFragment::new(
-                    cid, start, end, rlen, 0, mapq, is_rc, is_paired, false,
-                ));
-            }
+    // Parallel `3 * lex_rank[chrom1] + {0, 1, 2}`-sharded Phase 2:
+    // Every shard independently runs k-way merge -> O(1) ±wobble 2D dedup -> QC + SV + CNV/var-DP
+    // + zero-alloc `.pairs` formatting + SAMv1 BGZF block compression, merges commutative/associative
+    // accumulators immediately under `merged` (eliminating O(num_shards) peak RAM), and concatenates
+    // raw BGZF shards in exact lexicographical `(chrom1, chrom2)` order with `-t 1 == -t 64` determinism!
+    let shard_results = sorter.finish_sharded_parallel(|sid, stream| {
+        let mut local_deduper = HicWobbleDeduper::new(cfg.hic_dedup_wobble);
+        let mut local_qc = HicQcAccum::new();
+        let mut local_bait = bait_template.as_ref().map(BaitIntervalIndex::spawn_empty_shard);
+        let mut local_trans = if bait_template.is_none() {
+            Some(trans_template.spawn_empty_shard())
+        } else {
+            None
+        };
+        let mut local_100k_mq20 = vec![0u32; total_bins_100k];
+        let mut local_100k_mq30 = vec![0u32; total_bins_100k];
+        let mut local_25k_all = vec![0u32; total_bins_25k];
+        let mut local_cnv_anchors = 0u64;
+        let mut local_var_dp: Vec<Vec<u32>> = streaming_var_pos
+            .iter()
+            .map(|v| vec![0u32; v.len()])
+            .collect();
+        let mut local_anchor_frags: Vec<UniqueFragment> = Vec::new();
+
+        let shard_path_opt = shard_dir_opt
+            .as_ref()
+            .map(|d| d.join(format!("pairs_shard_{sid:05}.bgzf")));
+        let mut local_pw = match shard_path_opt.as_deref() {
+            Some(p) => Some(PairsShardWriter::create(p, &chrom_names, cfg.emit_allele_pairs)?),
+            None => None,
         };
 
-        let clen1 = chroms[c.chrom1 as usize].length;
-        let clen2 = chroms[c.chrom2 as usize].length;
-        let se_junction_coords = is_single_end && cfg.se_pair_pos == SePairPosMode::Junction;
-        if c.is_short_fr() && c.is_cis() && !se_junction_coords {
-            let s = c.pos1.min(clen1.saturating_sub(1));
-            let e = c.pos2.saturating_add(1).min(clen1);
-            observe_anchor(c.chrom1, s, e, c.mapq1.min(c.mapq2), false, true);
-        } else {
-            // In PE / SE-Outer mode, `pos` is the outer 5' end (`+` extends right, `-` extends left).
-            // In SE-Junction mode, `pos` is the inner junction (`+` extends left, `-` extends right).
+        stream.for_each_contact(|c| {
+            if cfg.enable_dedup && !local_deduper.observe_sorted(&c) {
+                return Ok(());
+            }
+            local_qc.observe_dedup_contact(&c);
+
+            let clen1 = chroms[c.chrom1 as usize].length;
+            let clen2 = chroms[c.chrom2 as usize].length;
+
+            // Compute the two 150 bp read-anchor intervals in read direction for capture bait overlap
+            // (and for ligated 1D anchor projection below).
             let extend_right1 = if se_junction_coords {
                 c.strand1_rc()
             } else {
@@ -1696,8 +1829,6 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
                     c.pos1.saturating_add(1).min(clen1),
                 )
             };
-            observe_anchor(c.chrom1, s1, e1, c.mapq1, c.strand1_rc(), false);
-
             let extend_right2 = if se_junction_coords {
                 c.strand2_rc()
             } else {
@@ -1711,15 +1842,164 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
                     c.pos2.saturating_add(1).min(clen2),
                 )
             };
-            observe_anchor(c.chrom2, s2, e2, c.mapq2, c.strand2_rc(), false);
+
+            let mut emit_this_pair = true;
+            if let Some(ref mut bi) = local_bait {
+                let (h1, h2) = bi.observe_pair_overlap(c.chrom1, s1, e1, c.chrom2, s2, e2);
+                if cfg.keep_on_bait_only && !(h1 || h2) {
+                    emit_this_pair = false;
+                }
+            } else if let Some(ref mut ts) = local_trans {
+                ts.observe_contact(&c);
+            }
+            if emit_this_pair {
+                if let Some(ref mut pw) = local_pw {
+                    pw.write_contact(&c)?;
+                }
+            }
+
+            // 1D anchor projection:
+            // - Short linear FR molecules (`is_short_fr`) emit ONE merged interval `[pos1, pos2+1)`.
+            // - Ligated contacts emit two 150 bp downstream intervals in 3' strand direction.
+            let mut observe_anchor =
+                |cid: u16, start: u32, end: u32, mapq: u8, is_rc: bool, is_paired: bool| {
+                    let cidx = cid as usize;
+                    if cidx >= n_chroms || end <= start {
+                        return;
+                    }
+                    if mapq >= 20 && chroms[cidx].is_primary_nuclear() {
+                        let mid = start + (end - start) / 2;
+                        let (off100, cnt100) = chrom_100k_off[cidx];
+                        if cnt100 > 0 {
+                            let bi = (mid / 100_000) as usize;
+                            if bi < cnt100 {
+                                local_100k_mq20[off100 + bi] =
+                                    local_100k_mq20[off100 + bi].saturating_add(1);
+                                if mapq >= 30 {
+                                    local_100k_mq30[off100 + bi] =
+                                        local_100k_mq30[off100 + bi].saturating_add(1);
+                                }
+                            }
+                        }
+                        let (off25, cnt25) = chrom_25k_off[cidx];
+                        if cnt25 > 0 {
+                            let bi = (mid / 25_000) as usize;
+                            if bi < cnt25 {
+                                local_25k_all[off25 + bi] =
+                                    local_25k_all[off25 + bi].saturating_add(1);
+                            }
+                        }
+                        local_cnv_anchors += 1;
+
+                        if !materialize_1d_frags && !streaming_var_pos.is_empty() {
+                            let vp = &streaming_var_pos[cidx];
+                            if !vp.is_empty() {
+                                let mut k = vp.partition_point(|&p| p < start);
+                                while k < vp.len() && vp[k] < end {
+                                    local_var_dp[cidx][k] =
+                                        local_var_dp[cidx][k].saturating_add(1);
+                                    k += 1;
+                                }
+                            }
+                        }
+                    }
+                    if materialize_1d_frags {
+                        let rlen = (end - start).min(u16::MAX as u32) as u16;
+                        local_anchor_frags.push(UniqueFragment::new(
+                            cid, start, end, rlen, 0, mapq, is_rc, is_paired, false,
+                        ));
+                    }
+                };
+
+            if c.is_short_fr() && c.is_cis() && !se_junction_coords {
+                let s = c.pos1.min(clen1.saturating_sub(1));
+                let e = c.pos2.saturating_add(1).min(clen1);
+                observe_anchor(c.chrom1, s, e, c.mapq1.min(c.mapq2), false, true);
+            } else {
+                observe_anchor(c.chrom1, s1, e1, c.mapq1, c.strand1_rc(), false);
+                observe_anchor(c.chrom2, s2, e2, c.mapq2, c.strand2_rc(), false);
+            }
+            Ok(())
+        })?;
+
+        let written = match local_pw {
+            Some(pw) => pw.finish()?,
+            None => 0,
+        };
+        let keep_path = if written > 0 { shard_path_opt } else { None };
+        // Merge commutative/associative shard accumulators immediately before dropping local Vecs
+        {
+            let mut g = merged.lock().expect("phase2 merged mutex poisoned");
+            g.hic_qc.merge_dedup(&local_qc);
+            g.duplicate_contacts += local_deduper.duplicate_contacts;
+            if let Some(ts) = local_trans {
+                g.trans_sv.merge_from(ts);
+            }
+            if let (Some(ref mut dst_b), Some(ref src_b)) = (&mut g.bait_idx, &local_bait) {
+                dst_b.merge_from(src_b);
+            }
+            for (d, s) in g.counts_100k_mq20.iter_mut().zip(local_100k_mq20) {
+                *d = d.saturating_add(s);
+            }
+            for (d, s) in g.counts_100k_mq30.iter_mut().zip(local_100k_mq30) {
+                *d = d.saturating_add(s);
+            }
+            for (d, s) in g.counts_25k_all.iter_mut().zip(local_25k_all) {
+                *d = d.saturating_add(s);
+            }
+            g.total_cnv_anchors += local_cnv_anchors;
+            for (dst_c, src_c) in g.streaming_var_dp.iter_mut().zip(local_var_dp) {
+                for (d, s) in dst_c.iter_mut().zip(src_c) {
+                    *d = d.saturating_add(s);
+                }
+            }
         }
-        Ok(())
+        Ok(Phase2ShardOut {
+            anchor_frags: local_anchor_frags,
+            pairs_shard_path: keep_path,
+            pairs_written: written,
+        })
     })?;
 
-    let pairs_written = match pairs_writer {
-        Some(pw) => pw.finish()?,
-        None => 0,
-    };
+    let Phase2Merged {
+        hic_qc,
+        duplicate_contacts: total_duplicate_contacts,
+        trans_sv,
+        bait_idx,
+        counts_100k_mq20,
+        counts_100k_mq30,
+        counts_25k_all,
+        total_cnv_anchors,
+        streaming_var_dp,
+    } = merged.into_inner().expect("phase2 merged mutex poisoned");
+    drop(bait_template);
+    drop(trans_template);
+
+    // Deterministically assemble 1D anchor fragments & BGZF shards in ascending `shard_id` order
+    let mut pairs_written = 0u64;
+    let mut bgzf_shard_paths: Vec<PathBuf> = Vec::with_capacity(shard_results.len());
+    for (_sid, so) in shard_results {
+        if materialize_1d_frags {
+            anchor_frags.extend(so.anchor_frags);
+        }
+        pairs_written += so.pairs_written;
+        if let Some(sp) = so.pairs_shard_path {
+            bgzf_shard_paths.push(sp);
+        }
+    }
+
+    if cfg.emit_pairs {
+        let pairs_path = PathBuf::from(format!("{}.pairs.gz", cfg.out_prefix.display()));
+        PairsGzWriter::assemble_from_bgzf_shards(
+            &pairs_path,
+            didx,
+            cfg.emit_allele_pairs,
+            cfg.keep_chrm,
+            &bgzf_shard_paths,
+        )?;
+    }
+    // Reclaim RAII temp spill & shard BGZF directory immediately!
+    drop(sorter);
 
     // Phase 2: Summarize microbial / viral / 17-cassette vectors / spike-ins
     let requested_kmer_spikein =
@@ -1932,13 +2212,14 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         None
     };
 
-    // Phase 3: DNA CNV/LOH/HomDel/ecDNA (zero RF circular-pair pollution; streaming for Hi-C/Micro-C!)
+    // Phase 3: DNA CNV/LOH/HomDel/ecDNA (automatically skipped when --bait-bed is active,
+    // because targeted bait enrichment breaks uniform whole-genome background assumptions).
     let (active_windows, window_label): (&[EnrichedWindow], &str) = match external_peaks.as_deref()
     {
         Some(ext) => (ext, "ExternalPeak"),
         None => (&internal_windows, "InternalWindow"),
     };
-    let cnv_report = if cfg.emit_cnv {
+    let cnv_report = if cfg.emit_cnv && bait_idx.is_none() {
         let sc_opt = if site_counts.is_empty() {
             None
         } else {
@@ -1980,10 +2261,15 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
     };
 
     // Phase 4C: 1 Mb x 1 Mb Translocation & ecDNA trans-hub screening
-    let focal_calls = cnv_report
-        .as_ref()
-        .map_or(&[][..], |r| r.focal_events.as_slice());
-    let trans_hubs = trans_sv.call_translocations_and_ecdna_hubs(didx, focal_calls);
+    // (skipped when --bait-bed is active; still writes header-only `.trans_hubs.tsv` for schema stability).
+    let trans_hubs = if bait_idx.is_some() {
+        Vec::new()
+    } else {
+        let focal_calls = cnv_report
+            .as_ref()
+            .map_or(&[][..], |r| r.focal_events.as_slice());
+        trans_sv.call_translocations_and_ecdna_hubs(didx, focal_calls)
+    };
     write_trans_hubs_tsv(&cfg.out_prefix, &trans_hubs)?;
 
     // Phase 3: Accessible-region / hotspot variants
@@ -2037,7 +2323,7 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
         cfg.walks_policy.as_str().to_owned(),
         cfg.hic_dedup_wobble,
         hic_qc,
-        wobble_deduper.duplicate_contacts,
+        total_duplicate_contacts,
         if materialize_1d_frags {
             Some(internal_window_frip)
         } else {
@@ -2049,7 +2335,8 @@ pub fn run_hic_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOu
             None
         },
         elapsed_secs,
-    );
+    )
+    .with_bait_capture(bait_idx.as_ref().map(|b| b.finalize(cfg.keep_on_bait_only)));
     write_hic_qc_reports(&cfg.out_prefix, &hic_qc_report)?;
 
     // Build unified 2-line horizontal `.qc.tsv` summary
@@ -2675,6 +2962,209 @@ mod tests {
         assert_eq!(
             pairs1, pairs4,
             "SE Ultima Micro-C .pairs.gz must be byte-for-bit identical between -t 1 and -t 4!"
+        );
+
+        // Also verify parallel multi-lane SE gzip reading (`lane1.fq.gz,lane2.fq.gz,lane3.fq.gz`)
+        // produces exact contact counts and bit-for-bit identical .pairs.gz across -t 1 vs -t 4!
+        {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            let raw_lines: Vec<String> = std::fs::read_to_string(&fq_path)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            let n_rec = raw_lines.len() / 4;
+            let mut lane_paths = Vec::new();
+            for li in 0..3usize {
+                let lp = dir.path().join(format!("se_lane_{li}.fq.gz"));
+                let mut gz = GzEncoder::new(File::create(&lp).unwrap(), Compression::fast());
+                for r in (li..n_rec).step_by(3) {
+                    for k in 0..4 {
+                        writeln!(gz, "{}", raw_lines[r * 4 + k]).unwrap();
+                    }
+                }
+                gz.finish().unwrap();
+                lane_paths.push(lp.to_string_lossy().into_owned());
+            }
+            let joined = PathBuf::from(lane_paths.join(","));
+            let run_ml = |prefix: &str, threads: usize| {
+                let out_p = dir.path().join(prefix);
+                let mut cfg = ProfileConfig::for_assay(
+                    joined.clone(),
+                    None,
+                    out_p.clone(),
+                    AssayPreset::MicroC,
+                );
+                cfg.apply_platform(SequencingPlatform::Ultima);
+                cfg.se_pair_pos = SePairPosMode::Junction;
+                cfg.enable_builtin_qc = false;
+                cfg.emit_cnv = false;
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let res = pool.install(|| run_hic_profile(&didx, &cfg).unwrap());
+                let mut gz = MultiGzDecoder::new(
+                    File::open(format!("{}.pairs.gz", out_p.display())).unwrap(),
+                );
+                let mut txt = Vec::new();
+                gz.read_to_end(&mut txt).unwrap();
+                (res, txt)
+            };
+            let (ml1, p_ml1) = run_ml("ml_se_t1", 1);
+            let (_ml4, p_ml4) = run_ml("ml_se_t4", 4);
+            assert_eq!(ml1.hic_qc.as_ref().unwrap().accum.total_pairs, 65);
+            assert_eq!(ml1.hic_qc.as_ref().unwrap().accum.unique_contacts, 30);
+            assert_eq!(p_ml1, p_ml4, "Multi-lane SE .pairs.gz must be deterministic (-t 1 == -t 4)");
+        }
+    }
+
+    #[test]
+    fn test_capture_hic_bait_bed_qc_filtering_and_guardrails() {
+        use drongo_index::{build_didx_from_files, IndexBuildConfig, MmapDidx};
+        use flate2::read::MultiGzDecoder;
+        use std::fs::File;
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_chr = |len: usize, seed: u64| -> Vec<u8> {
+            let mut x = seed;
+            let mut seq = vec![0u8; len];
+            for b in &mut seq {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = b"ACGT"[((x >> 62) & 3) as usize];
+            }
+            seq
+        };
+        let chr1 = make_chr(60_000, 0x1234_5678_9abc_def1);
+        let chr2 = make_chr(60_000, 0xfeed_face_cafe_babe);
+        let fa_path = dir.path().join("cap.fa");
+        {
+            let mut f = File::create(&fa_path).unwrap();
+            writeln!(f, ">chr1").unwrap();
+            f.write_all(&chr1).unwrap();
+            writeln!(f, "\n>chr2").unwrap();
+            f.write_all(&chr2).unwrap();
+            writeln!(f).unwrap();
+        }
+        let didx_path = dir.path().join("cap.didx");
+        build_didx_from_files(
+            &fa_path,
+            None,
+            None,
+            &didx_path,
+            &IndexBuildConfig {
+                minimizer_k: 15,
+                minimizer_w: 5,
+                embed_grch38_metadata: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let didx = MmapDidx::open(&didx_path).unwrap();
+
+        // Bait BED: 2 regions on chr1 (10000..11000, 20000..21000) and 1 unused region on chr2 (45000..46000)
+        let bait_bed = dir.path().join("baits.bed");
+        {
+            let mut bf = File::create(&bait_bed).unwrap();
+            writeln!(bf, "chr1\t10000\t11000").unwrap();
+            writeln!(bf, "chr1\t20000\t21000").unwrap();
+            writeln!(bf, "chr2\t45000\t46000").unwrap();
+        }
+
+        // Synthesize 30 PE pairs:
+        //  - 10 bait-bait (chr1:10200.. <-> chr1:20200..)
+        //  - 10 bait-other (chr1:10400.. <-> chr2:15000..)
+        //  - 10 off-bait (chr1:40000.. <-> chr2:25000..)
+        let r1_path = dir.path().join("cap_R1.fq");
+        let r2_path = dir.path().join("cap_R2.fq");
+        {
+            let mut f1 = File::create(&r1_path).unwrap();
+            let mut f2 = File::create(&r2_path).unwrap();
+            let q = "I".repeat(100);
+            for i in 0..10usize {
+                let p1 = 10_100 + i * 30;
+                let p2 = 20_100 + i * 30;
+                writeln!(f1, "@bb_{i}/1\n{}\n+\n{q}", std::str::from_utf8(&chr1[p1..p1 + 100]).unwrap()).unwrap();
+                writeln!(f2, "@bb_{i}/2\n{}\n+\n{q}", std::str::from_utf8(&chr1[p2..p2 + 100]).unwrap()).unwrap();
+            }
+            for i in 0..10usize {
+                let p1 = 10_500 + i * 30;
+                let p2 = 15_000 + i * 30;
+                writeln!(f1, "@bo_{i}/1\n{}\n+\n{q}", std::str::from_utf8(&chr1[p1..p1 + 100]).unwrap()).unwrap();
+                writeln!(f2, "@bo_{i}/2\n{}\n+\n{q}", std::str::from_utf8(&chr2[p2..p2 + 100]).unwrap()).unwrap();
+            }
+            for i in 0..10usize {
+                let p1 = 40_000 + i * 30;
+                let p2 = 25_000 + i * 30;
+                writeln!(f1, "@off_{i}/1\n{}\n+\n{q}", std::str::from_utf8(&chr1[p1..p1 + 100]).unwrap()).unwrap();
+                writeln!(f2, "@off_{i}/2\n{}\n+\n{q}", std::str::from_utf8(&chr2[p2..p2 + 100]).unwrap()).unwrap();
+            }
+        }
+
+        // 1. Run with --bait-bed (unfiltered .pairs.gz) -> all 30 pairs written, exact 20/30 = 66.67% capture QC, CNV & trans_hubs auto-skipped!
+        let out_all = dir.path().join("cap_all");
+        let mut cfg_all = ProfileConfig::for_assay(
+            r1_path.clone(),
+            Some(r2_path.clone()),
+            out_all.clone(),
+            AssayPreset::Hic,
+        );
+        cfg_all.bait_bed = Some(bait_bed.clone());
+        cfg_all.enable_builtin_qc = false;
+        cfg_all.enable_adapter_trim = false;
+        cfg_all.emit_cnv = true; // Must still be auto-skipped by bait guardrail!
+        let res_all = run_hic_profile(&didx, &cfg_all).unwrap();
+        assert!(res_all.cnv_report.is_none(), "CNV must be auto-skipped when --bait-bed is active");
+        assert!(res_all.trans_hubs.is_empty(), "trans_hubs must be auto-skipped when --bait-bed is active");
+        assert_eq!(res_all.pairs_written, 30);
+        let bc_all = res_all.hic_qc.as_ref().unwrap().bait_capture.as_ref().unwrap();
+        assert_eq!(bc_all.bait_regions, 3);
+        assert_eq!(bc_all.bait_total_bp, 3000);
+        assert_eq!(bc_all.bait_regions_covered, 2);
+        assert_eq!(bc_all.bait_bait_pairs, 10);
+        assert_eq!(bc_all.bait_other_pairs, 10);
+        assert_eq!(bc_all.off_bait_pairs, 10);
+        assert_eq!(bc_all.on_bait_pairs, 20);
+        assert!((bc_all.capture_efficiency_pct - 66.6667).abs() < 0.05);
+        assert!(!bc_all.filtered_pairs_emitted);
+
+        // 2. Run with --bait-bed + --keep-on-bait-only (-t 1 vs -t 4) -> only 20 on-bait pairs emitted, bit-exact!
+        let run_filt = |name: &str, threads: usize| {
+            let out_p = dir.path().join(name);
+            let mut cfg = ProfileConfig::for_assay(
+                r1_path.clone(),
+                Some(r2_path.clone()),
+                out_p.clone(),
+                AssayPreset::Hic,
+            );
+            cfg.bait_bed = Some(bait_bed.clone());
+            cfg.keep_on_bait_only = true;
+            cfg.enable_builtin_qc = false;
+            cfg.enable_adapter_trim = false;
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let res = pool.install(|| run_hic_profile(&didx, &cfg).unwrap());
+            let mut gz = MultiGzDecoder::new(File::open(format!("{}.pairs.gz", out_p.display())).unwrap());
+            let mut txt = Vec::new();
+            gz.read_to_end(&mut txt).unwrap();
+            let qc_txt = std::fs::read_to_string(format!("{}.hic_qc.tsv", out_p.display())).unwrap();
+            (res, txt, qc_txt)
+        };
+        let (rf1, p1, q1) = run_filt("filt_t1", 1);
+        let (_rf4, p4, q4) = run_filt("filt_t4", 4);
+        assert_eq!(rf1.pairs_written, 20);
+        let bc_f = rf1.hic_qc.as_ref().unwrap().bait_capture.as_ref().unwrap();
+        assert!(bc_f.filtered_pairs_emitted);
+        assert_eq!(bc_f.on_bait_pairs, 20);
+        assert_eq!(bc_f.off_bait_pairs, 10);
+        assert_eq!(p1, p4, "Filtered Capture Hi-C .pairs.gz must be deterministic across threads");
+        assert!(q1.contains("Capture_Efficiency_Pct\t66.67"));
+        assert!(q1.contains("Pairs_Filtered_To_Baits\ttrue"));
+        assert_eq!(
+            q1.replace("filt_t1", "S"),
+            q4.replace("filt_t4", "S"),
+            ".hic_qc.tsv must be deterministic across threads"
         );
     }
 }

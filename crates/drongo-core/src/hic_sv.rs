@@ -199,6 +199,33 @@ impl TransSvMatrix {
         *entry = entry.saturating_add(1);
     }
 
+    /// Create a zeroed shard-local matrix with the same layout/masking for parallel Phase 2.
+    pub fn spawn_empty_shard(&self) -> Self {
+        Self {
+            n_chroms: self.n_chroms,
+            chrom_bin_off: self.chrom_bin_off.clone(),
+            total_bins: self.total_bins,
+            bin_usable: self.bin_usable.clone(),
+            bin_cis_ge_2m: vec![0u64; self.total_bins],
+            bin_trans_marg: vec![0u64; self.total_bins],
+            trans_pairs: FxHashMap::default(),
+        }
+    }
+
+    /// Deterministically merge shard-local `trans` and `cis >= 2 Mb` counts.
+    pub fn merge_from(&mut self, other: Self) {
+        for (a, b) in self.bin_cis_ge_2m.iter_mut().zip(other.bin_cis_ge_2m) {
+            *a += b;
+        }
+        for (a, b) in self.bin_trans_marg.iter_mut().zip(other.bin_trans_marg) {
+            *a += b;
+        }
+        for (k, v) in other.trans_pairs {
+            let e = self.trans_pairs.entry(k).or_insert(0);
+            *e = e.saturating_add(v);
+        }
+    }
+
     /// Detect candidate inter-chromosomal translocations (`2×2` Mb blocks with per-chrom-pair
     /// marginal fold >= 8.0, local `6×6` Mb frame fold >= 4.0, >= 3/4 sub-bins enriched) AND
     /// evaluate `trans`-interaction hub enrichment on focal `cnv.rs` amplicons (`ecDNA_TransHub`).

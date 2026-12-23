@@ -19,7 +19,7 @@ description: >-
 
 # Drongo Zero-BAM Chromatin & 3D-Genome Workflow
 
-**Drongo** (`v0.5.0`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+**Drongo** (`v0.5.1`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 ## Scope & Tool Selection
 
@@ -144,6 +144,16 @@ drongo profile -t 16 \
   -1 ENCFF236LBE.fastq.gz,ENCFF308IOH.fastq.gz,ENCFF106PVL.fastq.gz \
   -o results/A673_ULTIMA_MICROC
 
+# 3c. Capture Hi-C / Promoter Capture Hi-C / RCMC (bait-capture QC + optional on-bait .pairs.gz filter)
+drongo profile -t 16 \
+  -x grch38.didx \
+  --assay hic \
+  --bait-bed promoter_baits.bed.gz \
+  --bait-pad 500 \
+  --keep-on-bait-only \
+  -1 pchic_R1.fastq.gz -2 pchic_R2.fastq.gz \
+  -o results/PCHIC_SAMPLE
+
 # 4. Disable built-in forensic QC when only alignments/tracks are needed
 drongo profile -t 16 -x grch38.didx --no-qc -1 r1.fq.gz -2 r2.fq.gz -o results/FAST_ONLY
 
@@ -160,7 +170,7 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progres
 - **Tracks & spike-ins:** `--emit-bedgraph`, `--emit-bigwig`, `--signal-mode fragment|cutsite`, `--track-norm cpm|spikein|raw|auto`, `--spikein-species auto|none|ecoli|yeast|dm6`, `--min-spikein-reads 500`.
 - **Peaks & module toggles:** `--peaks <bed[.gz]>`, `--fp-min-dp 3`, `--no-fragments`, `--no-str`, `--no-cnv`, `--no-variants`, `--no-wasp`.
 - **Sequencing platform preset:** `--platform illumina|ultima` (default `illumina`; aliases `ug100`/`ug`/`solaris`). `--platform ultima` sets `gap_open=-4`, enables clipped Gotoh homopolymer bridging, disables Wave-0 adapter/poly-G trimming and 18-locus STRs by default, and tightens homopolymer indel filtering while preserving SNV, WASP, CNV, sex, and DepMap auth sensitivity.
-- **3D Hi-C options:** supports both paired-end (`-1`/`-2`/`--interleaved`) and single-end chimeric (`-1` only) inputs; `--walks-policy 5unique|5any|all|mask`, `--se-pair-pos junction|outer` (default `junction` for SE variable-length dedup), `--hic-dedup-wobble 3`, `--emit-allele-pairs` (requires `-d`), `--max-hic-mem-mb 2048`, `--no-pairs`.
+- **3D Hi-C options:** supports paired-end (`-1`/`-2`/`--interleaved`), single-end chimeric (`-1` only), and Capture Hi-C / PCHi-C / RCMC inputs; `--walks-policy 5unique|5any|all|mask`, `--se-pair-pos junction|outer` (default `junction` for SE variable-length dedup), `--hic-dedup-wobble 3`, `--emit-allele-pairs` (requires `-d`), `--max-hic-mem-mb 2048`, `--no-pairs`, plus `--bait-bed <bed[.gz]>`, `--bait-pad 500`, and `--keep-on-bait-only` (emits 10 bait-capture QC rows in `.hic_qc.tsv`, rejects empty/unmatched BEDs, and automatically skips un-normalized CNV/`trans_hubs`).
 
 ## 4. Cross-Assay Cohort QC, STR Pooling & Paired Compare
 

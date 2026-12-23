@@ -663,21 +663,51 @@ fn gate_sparse_hom_alt_bins(bins: &mut [WorkingBin], didx: &MmapDidx) {
     }
 }
 
-/// Robust MAD-based standard deviation of autosomal `log2R` differences.
+/// Robust multi-scale MAD-based standard deviation of autosomal `log2R` differences.
+///
+/// Evaluates both adjacent (`lag = 1`) and medium-range within-chromosome lags (`lag = 10` and
+/// `lag = 25`, i.e. 1.0 Mb and 2.5 Mb at 100 kb resolution, gated on `chrom_len >= 4 * lag` so
+/// short synthetic contigs stay lag-1) and takes the maximum. For i.i.d. white noise, all lags
+/// have identical `median(|X_{i+k} - X_i|) / 0.9539 = sigma`; for Micro-C / Hi-C / ATAC libraries
+/// with 1–5 Mb MNase / A-B compartment autocorrelation, medium-range lags capture the true
+/// marginal wave amplitude instead of collapsing to the `0.12` floor and shattering neutral arms.
 fn estimate_log2r_sigma(bins: &[WorkingBin], didx: &MmapDidx) -> f64 {
     let chroms = didx.chroms();
+    let mut best_sigma = 0.0f64;
+    let mut any_valid = false;
     let mut diffs = Vec::new();
-    for w in bins.windows(2) {
-        if w[0].chrom_id == w[1].chrom_id && chroms[w[0].chrom_id as usize].is_autosome() {
-            diffs.push((w[1].log2r - w[0].log2r).abs());
+
+    for &lag in &[1usize, 10, 25] {
+        diffs.clear();
+        let mut i = 0;
+        while i < bins.len() {
+            let cid = bins[i].chrom_id;
+            let mut j = i + 1;
+            while j < bins.len() && bins[j].chrom_id == cid {
+                j += 1;
+            }
+            let len = j - i;
+            if chroms[cid as usize].is_autosome() && len > lag && (lag == 1 || len >= 4 * lag) {
+                for k in i..(j - lag) {
+                    diffs.push((bins[k + lag].log2r - bins[k].log2r).abs());
+                }
+            }
+            i = j;
+        }
+        if diffs.len() >= 10 {
+            let mad = median_f64(&mut diffs);
+            // For i.i.d. N(0, sigma^2), median(|X_{i+k} - X_i|) = 0.6745 * sqrt(2) * sigma = 0.9539 * sigma
+            let sig = mad / 0.9539;
+            if sig > best_sigma {
+                best_sigma = sig;
+            }
+            any_valid = true;
         }
     }
-    if diffs.len() < 10 {
+    if !any_valid {
         return 0.28;
     }
-    let mad = median_f64(&mut diffs);
-    // For i.i.d. N(0, sigma^2), median(|X_i - X_{i-1}|) = 0.6745 * sqrt(2) * sigma = 0.9539 * sigma
-    (mad / 0.9539).clamp(0.12, 0.75)
+    best_sigma.clamp(0.12, 0.75)
 }
 
 #[inline]
@@ -691,14 +721,30 @@ fn bin_emission_ll_core(
     include_state_prior: bool,
 ) -> f64 {
     let exp_l2r = state.expected_log2r_for(purity, ploidy);
-    let eff_sigma = if matches!(state, CnvState::AmpHigh | CnvState::HomDel) {
-        (sigma * 1.4).max(0.35)
-    } else {
-        sigma
+    let diff = bin.log2r - exp_l2r;
+    // Asymmetric (split-normal) tail widening for extreme copy states (`HomDel` and `AmpHigh`):
+    // - Outward tail (`bin.log2r < exp_l2r` for `HomDel`, `bin.log2r > exp_l2r` for `AmpHigh`)
+    //   uses wide `wide_sigma = (sigma * 1.4).max(0.35)` so deep deletions (`-5`) and high-copy
+    //   amplicons (`+4`) are never penalized.
+    // - Inward tail (toward neutral `0.0`) keeps tight `sigma` so `HomDel` cannot reach upward to
+    //   steal `-0.9..-1.2` hemizygous deletions and `AmpHigh` cannot reach downward to steal
+    //   neutral/low-gain bins. Split-normal normalization `-((sigma + wide_sigma) * 0.5).ln()`
+    //   remains continuous at `diff == 0`.
+    let wide_sigma = (sigma * 1.4).max(0.35);
+    let (eff_sigma, norm_sigma) = match state {
+        CnvState::HomDel => (
+            if diff < 0.0 { wide_sigma } else { sigma },
+            0.5 * (sigma + wide_sigma),
+        ),
+        CnvState::AmpHigh => (
+            if diff > 0.0 { wide_sigma } else { sigma },
+            0.5 * (sigma + wide_sigma),
+        ),
+        _ => (sigma, sigma),
     };
     // Clipped Student-t-like quadratic penalty (prevents single outlier bin from forcing a jump)
-    let z = ((bin.log2r - exp_l2r) / eff_sigma).clamp(-5.0, 5.0);
-    let mut ll = -0.5 * z * z - eff_sigma.ln();
+    let z = (diff / eff_sigma).clamp(-5.0, 5.0);
+    let mut ll = -0.5 * z * z - norm_sigma.ln();
     if include_state_prior {
         let baseline_st = if ploidy >= 3.0 {
             CnvState::BalGain22
@@ -951,10 +997,13 @@ fn build_autosomal_solver_segments(
             let pure_loh = hom_alt_n >= 6
                 && total_nonref > 0
                 && (hom_alt_n as f64 / total_nonref as f64) >= 0.85;
-            let mean_baf = if het_n > 0 {
+            // On genuinely pure-LOH segments (`>= 85%` HomAlt), include `hom_alt_snps` alongside
+            // residual `AF <= 0.95` sites so the `AF <= 0.95` het-window cap does not artificially
+            // pull `mean_baf` down from ~0.98 to ~0.86 and penalize true high-purity solutions!
+            let mean_baf = if pure_loh {
+                (baf_sum + hom_alt_baf_sum) / total_nonref as f64
+            } else if het_n > 0 {
                 baf_sum / het_n as f64
-            } else if pure_loh {
-                hom_alt_baf_sum / hom_alt_n as f64
             } else {
                 0.5
             };
@@ -1118,6 +1167,7 @@ fn estimate_purity_ploidy(
                 let w = seg.bins as f64 / total_w;
                 let baf_imb = seg_baf_imb[seg_idx];
                 let mut best_seg_err = f64::INFINITY;
+                let mut best_seg_capped = f64::INFINITY;
                 let mut best_state = (1u8, 1u8);
                 for &(maj, min) in GRID_STATES {
                     if maj == min && baf_imb {
@@ -1126,18 +1176,18 @@ fn estimate_purity_ploidy(
                     let cn = (maj + min) as f64;
                     let exp_lr = ((alpha * cn + (1.0 - alpha) * 2.0).max(0.05) / denom).log2();
                     let err_lr = (seg.mean_log2r - exp_lr).powi(2);
-                    let err_baf = if seg.het_snps >= 3 {
+                    let err_baf = if seg.pure_loh {
+                        let raw_baf = (alpha * (maj as f64) + (1.0 - alpha))
+                            / (alpha * cn + (1.0 - alpha) * 2.0).max(0.1);
+                        let exp_folded = raw_baf.max(1.0 - raw_baf).clamp(0.50, 0.995);
+                        let n_eff = (seg.het_snps + seg.hom_alt_snps) as f64;
+                        let snp_shrink = n_eff / (n_eff + 10.0);
+                        5.0 * snp_shrink * (seg.mean_baf - exp_folded).powi(2)
+                    } else if seg.het_snps >= 3 {
                         let raw_baf = (alpha * (maj as f64) + (1.0 - alpha))
                             / (alpha * cn + (1.0 - alpha) * 2.0).max(0.1);
                         let exp_folded = expected_folded_baf(raw_baf, seg.mean_het_dp, baf_rho);
                         let snp_shrink = (seg.het_snps as f64) / (seg.het_snps as f64 + 10.0);
-                        5.0 * snp_shrink * (seg.mean_baf - exp_folded).powi(2)
-                    } else if seg.pure_loh {
-                        let raw_baf = (alpha * (maj as f64) + (1.0 - alpha))
-                            / (alpha * cn + (1.0 - alpha) * 2.0).max(0.1);
-                        let exp_folded = raw_baf.max(1.0 - raw_baf).clamp(0.50, 0.995);
-                        let snp_shrink =
-                            (seg.hom_alt_snps as f64) / (seg.hom_alt_snps as f64 + 10.0);
                         5.0 * snp_shrink * (seg.mean_baf - exp_folded).powi(2)
                     } else {
                         0.0
@@ -1145,10 +1195,15 @@ fn estimate_purity_ploidy(
                     let tot = err_lr + err_baf;
                     if tot < best_seg_err {
                         best_seg_err = tot;
+                        // Cap `err_lr` (0.06) and `err_baf` (0.35) separately so a single GC/focal
+                        // depth outlier stays bounded while physically impossible low-purity BAF
+                        // violations on pure-LOH arms (e.g., BAF=0.95 vs alpha=0.35 mu=0.68) are
+                        // never erased by the tight `log2R` cap!
+                        best_seg_capped = err_lr.min(0.06) + err_baf.min(0.35);
                         best_state = (maj, min);
                     }
                 }
-                seg_loss += w * best_seg_err.min(0.06);
+                seg_loss += w * best_seg_capped;
                 let (bmaj, bmin) = best_state;
                 cn_weighted_sum += w * (bmaj + bmin) as f64;
                 if best_state == (0, 0) {
@@ -1157,16 +1212,17 @@ fn estimate_purity_ploidy(
                     cnloh_w += w;
                 } else if matches!(best_state, (2, 2) | (3, 3)) {
                     wgd_bal_w += w;
-                } else if matches!(best_state, (3, 1) | (3, 0) | (3, 2)) {
+                } else if baf_imb && matches!(best_state, (3, 1) | (3, 0) | (3, 2)) {
                     wgd_odd_w += w;
                 }
             }
             let fit_loss = seg_loss + 0.08 * (cn_weighted_sum - psi).powi(2);
             // Smooth, physically grounded priors against low-purity mirror degeneracies:
-            // - `homdel_pen`: disfavors mapping whole autosomes to phantom low-purity HomDel (0,0).
+            // - `homdel_pen`: disfavors mapping multi-Mb autosomal segments to cell-lethal whole-arm
+            //   HomDel (0,0) (especially at low purity where true 100%-pure HemDel mimics HomDel).
             // - `cnloh_mirror_pen`: disfavors low-purity mirrors claiming >45% pan-genome cnLOH (2,0)
             //   instead of true near-triploid Gain_2_1 (zero penalty for <=45% cnLOH or high purity).
-            let homdel_pen = 0.35 * homdel_w * (1.0 - alpha).powi(3);
+            let homdel_pen = 0.50 * homdel_w * (1.0 - alpha).powi(2) + 0.08 * homdel_w;
             let cnloh_mirror_pen = 0.025 * (cnloh_w - 0.45).max(0.0) * (1.0 - alpha).powi(2);
             let raw_loss = fit_loss + homdel_pen + cnloh_mirror_pen;
             if psi <= 3.05 && fit_loss < best_non_wgd_fit {
@@ -1807,11 +1863,33 @@ pub fn call_dna_cnv_from_bins(
                 hom_alt_n += b.hom_alt_snps as usize;
                 hom_alt_baf_sum += b.hom_alt_baf_sum;
             }
+            let eff_ploidy = purity * ploidy + 2.0 * (1.0 - purity);
+            let est_cn = ((eff_ploidy * 2.0_f64.powf(med_l2r) - 2.0 * (1.0 - purity))
+                / purity.max(0.2))
+            .clamp(0.0, 20.0);
+            // Arm-level state consistency: require extreme arm labels (`HomDel`, `Amp_High`) to
+            // cover a strict majority (>= 50%) of the arm AND agree with arm median CN/log2R, so
+            // split arms (e.g., 30% sub-arm deletion or 45% proximal amplicon) never emit a
+            // contradictory whole-arm `HomDel` at `Est_CN = 2.05` or `Amp_High` at `Est_CN = 2.50`
+            // (sub-arm events remain fully preserved in `.cnv.segments.tsv`).
+            let is_arm_state_consistent = |st: CnvState, cnt: usize| -> bool {
+                let is_majority = cnt * 2 >= sub.len();
+                match st {
+                    CnvState::HomDel => is_majority && (med_l2r <= -1.2 || est_cn <= 0.75),
+                    CnvState::AmpHigh => is_majority && (est_cn >= 3.5 || med_l2r >= 0.45),
+                    CnvState::HemDel => is_majority || est_cn <= 1.85,
+                    CnvState::Gain21
+                    | CnvState::BalGain22
+                    | CnvState::Gain31
+                    | CnvState::Gain30 => is_majority || est_cn >= 2.15,
+                    CnvState::Neutral | CnvState::CnLoh => true,
+                }
+            };
             // Break exact ties in favor of Neutral (index 2) rather than arbitrary high-CN states
             let mut dom_idx = 2usize;
             let mut best_cnt = state_counts[2];
             for (idx, &c) in state_counts.iter().enumerate() {
-                if c > best_cnt {
+                if c > best_cnt && is_arm_state_consistent(CnvState::ALL[idx], c) {
                     best_cnt = c;
                     dom_idx = idx;
                 }
@@ -1822,10 +1900,10 @@ pub fn call_dna_cnv_from_bins(
                 && hom_alt_n >= 10
                 && total_nonref > 0
                 && (hom_alt_n as f64 / total_nonref as f64) >= 0.88;
-            let mean_baf = if het_n > 0 {
+            let mean_baf = if pure_loh_arm {
+                (baf_sum + hom_alt_baf_sum) / total_nonref as f64
+            } else if het_n > 0 {
                 baf_sum / het_n as f64
-            } else if pure_loh_arm {
-                hom_alt_baf_sum / hom_alt_n as f64
             } else {
                 f64::NAN
             };
@@ -1834,10 +1912,6 @@ pub fn call_dna_cnv_from_bins(
             } else {
                 20.0
             };
-            let eff_ploidy = purity * ploidy + 2.0 * (1.0 - purity);
-            let est_cn = ((eff_ploidy * 2.0_f64.powf(med_l2r) - 2.0 * (1.0 - purity))
-                / purity.max(0.2))
-            .clamp(0.0, 20.0);
             let exp_bal = expected_folded_baf(0.50, mean_arm_dp, emp_baf_rho);
             let altered = dom_state.is_altered()
                 && ((est_cn - 2.0).abs() >= 0.55
@@ -3335,5 +3409,151 @@ mod tests {
         ];
         let mut b25p = simulate_12chrom_bins(&lowp_k, 0.25, 0.05, 0.015, 4, 50, 0xF520);
         check_arm_gate(&mut b25p, "low_purity_p=0.25", 7);
+    }
+
+    #[test]
+    fn test_cnv_microc_compartment_waves_pure_loh_and_asymmetric_homdel() {
+        // Reproduces the A-673 Ultima Micro-C edge case (ENCSR455KLX):
+        // - 120 bins/chrom (12 Mb synthetic chroms) with smooth 2.5 Mb sinusoidal MNase A/B
+        //   compartment waves (±0.25 log2R), where lag-1 diff MAD is tiny (~0.09) while 2.5 Mb
+        //   lag MAD reflects the true compartment amplitude (~0.24).
+        // - 100%-pure near-diploid karyotype with:
+        //   * 8 diploid neutral chroms (with compartment waves + Ultima-like rho=0.035 BAF),
+        //   * 1 pure-cnLOH chrom (residual AF<=0.95 sites at ~0.86 + >=88% HomAlt SNPs at 0.99),
+        //   * 1 chrom with a 40%-length CN=1 hemizygous deletion (log2R ~ -1.0, must be HemDel,
+        //     NEVER HomDel!),
+        //   * 1 split chrom (45% high-level amp at +1.35 + 55% deletion at -0.45),
+        //   * 1 chrom with whole-chrom Gain_2_1 (+0.58, BAF ~ 0.67).
+        let dir = tempfile::tempdir().unwrap();
+        let didx = build_12chrom_didx(dir.path());
+        let cfg = CnvConfig::default();
+        let mut rng = DetRng(0xA673_1122_3344_5566u64);
+
+        let bins_per_chr = 120usize;
+        let mut bins = Vec::with_capacity(12 * bins_per_chr);
+        for cid in 0..12u32 {
+            for b in 0..bins_per_chr {
+                // Smooth 2.5 Mb (25-bin period) A/B compartment wave + small bin noise
+                let phase = 2.0 * std::f64::consts::PI * (b as f64) / 25.0 + (cid as f64) * 0.7;
+                let wave = 0.24 * phase.sin() + rng.normal() * 0.05;
+
+                let (true_l2r, mu, is_pure_loh) = match cid {
+                    // Pure cnLOH (e.g. A-673 1p/17p): neutral depth + mostly HomAlt + noisy 0.86 tails
+                    8 => (0.0, 0.86, true),
+                    // 40% CN=1 hemizygous deletion (e.g. A-673 3p/17q): bins 36..84 at -1.0
+                    9 if (36..84).contains(&b) => (-1.0, 0.86, true),
+                    // Split arm (e.g. A-673 11p): 55% deleted (-0.45), 45% high amp (+1.35)
+                    10 if b >= 66 => (1.35, 0.78, false),
+                    10 => (-0.45, 0.65, false),
+                    // Whole-chrom Gain_2_1 (e.g. A-673 11q)
+                    11 => (0.585, 0.667, false),
+                    // Diploid neutral with compartment waves
+                    _ => (0.0, 0.50, false),
+                };
+                let raw_count = (1000.0 * 2.0_f64.powf(true_l2r + wave)).max(1.0);
+                let mut baf_snps = Vec::new();
+                let mut hom_alt_snps = 0u32;
+                let mut hom_alt_baf_sum = 0.0f64;
+                if is_pure_loh {
+                    // 10% residual AF<=0.95 sites (~0.86) + 90% AF>0.95 HomAlt (~0.99)
+                    if b % 4 == 0 {
+                        baf_snps.push((60, 52)); // 0.867
+                    }
+                    hom_alt_snps = 3;
+                    hom_alt_baf_sum = 3.0 * 0.99;
+                } else {
+                    for _ in 0..2 {
+                        let (dp, mj) = rng.betabinom_folded(60, mu, 0.035);
+                        if dp - mj >= 2 && (mj as f64 / dp as f64) <= 0.95 {
+                            baf_snps.push((dp, mj));
+                        }
+                    }
+                }
+                bins.push(WorkingBin {
+                    chrom_id: cid,
+                    start: (b as u32) * 100_000,
+                    end: ((b + 1) as u32) * 100_000,
+                    gc: 0.45,
+                    raw_count,
+                    log2r: 0.0,
+                    baf_snps,
+                    hom_alt_snps,
+                    hom_alt_baf_sum,
+                });
+            }
+        }
+
+        let (purity, ploidy, _rho, sigma, states) =
+            solve_working_bins(&didx, &mut bins, false, &cfg);
+
+        // 1. Multi-scale sigma captures the 2.5 Mb compartment wave instead of flooring at 0.12
+        assert!(
+            sigma >= 0.20,
+            "multi-scale estimate_log2r_sigma collapsed on compartment waves: sigma={sigma:.3}"
+        );
+        // 2. Pure cell line must stay high-purity & near-diploid (NOT collapse to 0.40 or WGD!)
+        assert!(
+            purity >= 0.75,
+            "pure Micro-C cell line purity collapsed: purity={purity:.2}, ploidy={ploidy:.2}, sigma={sigma:.3}"
+        );
+        assert!(
+            (1.75..=2.45).contains(&ploidy),
+            "near-diploid Micro-C cell line drifted in ploidy: ploidy={ploidy:.2}, purity={purity:.2}"
+        );
+        // 3. 40%-arm CN=1 hemizygous deletion (cid 9, bins 36..84) must be HemDel, NOT HomDel!
+        let del_slice = &states[9 * bins_per_chr + 36..9 * bins_per_chr + 84];
+        let n_hemdel = del_slice.iter().filter(|&&s| s == CnvState::HemDel).count();
+        let n_homdel = del_slice.iter().filter(|&&s| s == CnvState::HomDel).count();
+        assert_eq!(
+            n_homdel, 0,
+            "CN=1 hemizygous deletion was mislabeled as HomDel ({n_homdel}/48 bins, purity={purity:.2})"
+        );
+        assert!(
+            n_hemdel >= 36,
+            "CN=1 hemizygous deletion lost HemDel recall ({n_hemdel}/48 bins)"
+        );
+        // 4. Pure cnLOH chrom (cid 8) must be called CnLoh (majority)
+        let loh_slice = &states[8 * bins_per_chr..9 * bins_per_chr];
+        let n_cnloh = loh_slice.iter().filter(|&&s| s == CnvState::CnLoh).count();
+        assert!(
+            n_cnloh >= 90,
+            "pure cnLOH chrom lost CnLoh recall ({n_cnloh}/120 bins)"
+        );
+        // 5. Neutral chroms (0..8) must NOT shatter into fake HomDel / AmpHigh segments
+        let neutral_bad = states[0..8 * bins_per_chr]
+            .iter()
+            .filter(|&&s| matches!(s, CnvState::HomDel | CnvState::AmpHigh))
+            .count();
+        assert_eq!(
+            neutral_bad, 0,
+            "neutral compartment-wave chroms emitted {neutral_bad} false HomDel/AmpHigh bins"
+        );
+        // 6. Direct asymmetric split-normal check: HomDel must lose to HemDel at log2R=-1.0
+        //    (purity=0.95, ploidy=2.0) while still winning at deep focal log2R=-3.0!
+        let mk_bin = |l2r: f64| WorkingBin {
+            chrom_id: 0,
+            start: 0,
+            end: 100_000,
+            gc: 0.45,
+            raw_count: 100.0,
+            log2r: l2r,
+            baf_snps: Vec::new(),
+            hom_alt_snps: 0,
+            hom_alt_baf_sum: 0.0,
+        };
+        let b_hem = mk_bin(-1.0);
+        let ll_hem_as_hem = bin_emission_ll_core(&b_hem, CnvState::HemDel, 0.95, 2.0, 0.22, 0.03, true);
+        let ll_hem_as_hom = bin_emission_ll_core(&b_hem, CnvState::HomDel, 0.95, 2.0, 0.22, 0.03, true);
+        assert!(
+            ll_hem_as_hem > ll_hem_as_hom + 2.0,
+            "HomDel must not beat HemDel at log2R=-1.0: hem={ll_hem_as_hem:.2} vs hom={ll_hem_as_hom:.2}"
+        );
+        let b_deep = mk_bin(-3.5);
+        let ll_deep_as_hem = bin_emission_ll_core(&b_deep, CnvState::HemDel, 0.95, 2.0, 0.22, 0.03, true);
+        let ll_deep_as_hom = bin_emission_ll_core(&b_deep, CnvState::HomDel, 0.95, 2.0, 0.22, 0.03, true);
+        assert!(
+            ll_deep_as_hom > ll_deep_as_hem,
+            "HomDel must still win at deep log2R=-3.5: hom={ll_deep_as_hom:.2} vs hem={ll_deep_as_hem:.2}"
+        );
     }
 }

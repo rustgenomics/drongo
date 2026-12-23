@@ -192,6 +192,15 @@ enum Commands {
         /// Skip writing 4DN BGZF `.pairs.gz` in 3D conformation modes.
         #[arg(long = "no-pairs", default_value_t = false)]
         no_pairs: bool,
+        /// Optional Capture Hi-C / Promoter Capture Hi-C / RCMC bait BED (`plain` or `.gz`). Computes `Capture_Efficiency_Pct`, `Bait_Bait_Pairs`, `Bait_Other_Pairs`, and `Off_Bait_Pairs` in `.hic_qc.tsv`, and auto-skips uniform-background genome-wide CNV and `trans_hubs`.
+        #[arg(long = "bait-bed")]
+        bait_bed: Option<PathBuf>,
+        /// Optional symmetric padding (bp) applied to `--bait-bed` intervals (default `0`).
+        #[arg(long = "bait-pad", default_value_t = 0, requires = "bait_bed")]
+        bait_pad: u32,
+        /// When `--bait-bed` is set, write only contacts with >= 1 anchor overlapping a bait into `.pairs.gz`.
+        #[arg(long = "keep-on-bait-only", default_value_t = false, requires = "bait_bed")]
+        keep_on_bait_only: bool,
         /// Exit with code 2 after writing all outputs if `Signal_QC_Status` is a `FAIL_*` verdict (e.g. `FAIL_FLAT_BACKGROUND`). Default is warn-only (exit 0); never fails on `PASS`, `WARN_*`, `Control_Exempt`, or `Not_Applicable`.
         #[arg(long = "fail-on-bad-qc", default_value_t = false)]
         fail_on_bad_qc: bool,
@@ -483,6 +492,9 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
             emit_allele_pairs,
             max_hic_mem_mb,
             no_pairs,
+            bait_bed,
+            bait_pad,
+            keep_on_bait_only,
             fail_on_bad_qc,
         } => {
             let assay_preset = AssayPreset::parse(&assay).ok_or_else(|| {
@@ -589,7 +601,23 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
             cfg.max_hic_mem_mb = max_hic_mem_mb.max(64);
             if assay_preset.is_3d_conformation() {
                 cfg.emit_pairs = !no_pairs;
+            } else if bait_bed.is_some() {
+                return Err(DrongoError::InvalidParam(
+                    "--bait-bed is only supported for 3D conformation assays (hic|microc|hichip)"
+                        .to_owned(),
+                ));
             }
+            if let Some(ref bb) = bait_bed {
+                eprintln!(
+                    "[drongo profile] --bait-bed active ({}, pad={} bp, keep_on_bait_only={}): computing capture QC in .hic_qc.tsv; auto-skipping uniform-background genome-wide CNV and trans_hubs.",
+                    bb.display(),
+                    bait_pad,
+                    keep_on_bait_only
+                );
+            }
+            cfg.bait_bed = bait_bed;
+            cfg.bait_pad = bait_pad;
+            cfg.keep_on_bait_only = keep_on_bait_only;
 
             let res = run_profile(&didx, &cfg)?;
             let q = &res.qc;
@@ -618,8 +646,21 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
                     .hichip_frip
                     .map(|f| format!(" | 1D_FRiP={f:.3}"))
                     .unwrap_or_default();
+                let bait_str = hqc
+                    .bait_capture
+                    .as_ref()
+                    .map(|b| {
+                        format!(
+                            " | capture={:.1}% (BB={} BO={} off={})",
+                            b.capture_efficiency_pct,
+                            b.bait_bait_pairs,
+                            b.bait_other_pairs,
+                            b.off_bait_pairs
+                        )
+                    })
+                    .unwrap_or_default();
                 println!(
-                    "Drongo {} ({}) done in {:.2}s | pairs={} valid={} dup={:.1}% chrM={:.2}% | cis={:.1}% (cis>=20kb={:.1}%) trans={:.1}% | trans_hubs={}{} | sex={}{}{}",
+                    "Drongo {} ({}) done in {:.2}s | pairs={} valid={} dup={:.1}% chrM={:.2}% | cis={:.1}% (cis>=20kb={:.1}%) trans={:.1}% | trans_hubs={}{}{} | sex={}{}{}",
                     q.sample_name,
                     q.assay.as_str(),
                     hqc.elapsed_secs,
@@ -632,6 +673,7 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
                     hqc.trans_pct,
                     res.trans_hubs.len(),
                     hichip_str,
+                    bait_str,
                     res.sex_qc.inferred_sex,
                     fp_str,
                     sp_str,

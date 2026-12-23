@@ -54,10 +54,13 @@ pub use fingerprint::{
     SiteObsEvent, TrackedSiteCounts, TrackedSiteIndex, CANONICAL_QC_COLUMNS,
 };
 pub use hic_dedup::{
-    HicContact, HicContactSorter, HicWobbleDeduper, PairsGzWriter, Pass1ExactPairGate,
+    contact_shard_id, HicContact, HicContactSorter, HicWobbleDeduper, PairsGzWriter,
+    PairsShardWriter, Pass1ExactPairGate, ShardContactStream,
 };
 pub use hic_pipeline::run_hic_profile;
-pub use hic_qc::{write_hic_qc_reports, HicQcAccum, HicQcReport};
+pub use hic_qc::{
+    write_hic_qc_reports, BaitCaptureQc, BaitIntervalIndex, HicQcAccum, HicQcReport,
+};
 pub use hic_sv::{write_trans_hubs_tsv, TransHubCall, TransSvMatrix};
 pub use microbial::{
     build_microbial_screen, builtin_microbial_panel, builtin_microbial_screen,

@@ -12,7 +12,7 @@
 //!   directory next to `--out-prefix` (never `/tmp` `tmpfs`) and performs bounded-fan-in (`<= 64`
 //!   open FDs per pass) k-way merge sort, producing **bit-for-bit identical** output to in-memory sort.
 
-use crate::bgzf::BgzfWriter;
+use crate::bgzf::{compress_bgzf_block, BgzfWriter, BGZF_EOF_BLOCK, BGZF_MAX_BLOCK_SIZE};
 use crate::{DrongoError, Result};
 use bytemuck::{Pod, Zeroable};
 use drongo_align::PairType;
@@ -22,14 +22,16 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// Maximum open temporary run files per k-way merge pass (well below macOS `RLIMIT_NOFILE = 256`).
 const MAX_MERGE_FANIN: usize = 64;
+/// Maximum spill runs kept before parallel `3 * lex_rank[chrom1] + {0, 1, 2}` sharded Phase 2 merge.
+const MAX_SHARD_RUNS: usize = 8;
 /// Buffer size per reader during k-way merge (`128 KiB * 64 = 8 MiB`).
 const MERGE_READ_BUF_BYTES: usize = 128 * 1024;
 /// Batch size for parallel BGZF `.pairs.gz` compression (`4 MiB`).
@@ -236,6 +238,25 @@ pub fn build_chrom_lex_rank(didx: &MmapDidx) -> Vec<u16> {
     rank
 }
 
+/// Deterministic `(lex_rank[chrom1], cmp(lex_rank[chrom2], lex_rank[chrom1]))` shard ID that
+/// strictly preserves global 4DN `(lex_rank[chrom1], lex_rank[chrom2], pos1, pos2)` sort order
+/// even when `#chromsize:` `chrom_id` order (`chr2 < chr10`) differs from ASCII-lex order
+/// (`"chr10" < "chr2"`): for fixed `r1 = lex_rank[chrom1]`, `r2 < r1` (`0`), `r2 == r1` (`1`),
+/// and `r2 > r1` (`2`) are strictly monotonic and never share `(chrom1, chrom2)` across shards.
+#[inline]
+pub fn contact_shard_id(c: &HicContact, lex_rank: &[u16]) -> u32 {
+    let r1 = lex_rank[c.chrom1 as usize] as u32;
+    let r2 = lex_rank[c.chrom2 as usize] as u32;
+    let sub = if r2 < r1 {
+        0
+    } else if r2 == r1 {
+        1
+    } else {
+        2
+    };
+    r1 * 3 + sub
+}
+
 /// Bounded-RAM contact accumulator & external k-way merge sorter (RAII temp directory next to `-o`).
 pub struct HicContactSorter {
     lex_rank: Vec<u16>,
@@ -244,6 +265,9 @@ pub struct HicContactSorter {
     spill_dir: Option<TempDir>,
     spill_parent: PathBuf,
     run_files: Vec<PathBuf>,
+    /// Per-spill-run sorted `(shard_id, byte_offset, contact_count)` index for zero-copy
+    /// parallel `3 * lex_rank[chrom1] + {0, 1, 2}` sharded Phase 2 merge.
+    run_shard_ranges: Vec<Vec<(u32, u64, u64)>>,
     total_pushed: u64,
 }
 
@@ -270,8 +294,14 @@ impl HicContactSorter {
             spill_dir: None,
             spill_parent,
             run_files: Vec::new(),
+            run_shard_ranges: Vec::new(),
             total_pushed: 0,
         }
+    }
+
+    /// Ensure the RAII temp directory next to `--out` exists and return its path.
+    pub fn ensure_temp_dir(&mut self) -> Result<PathBuf> {
+        Ok(self.ensure_spill_dir()?.to_path_buf())
     }
 
     #[inline]
@@ -311,6 +341,12 @@ impl HicContactSorter {
         }
         let lex = &self.lex_rank;
         self.buf.par_sort_unstable_by_key(|c| c.sort_key(lex));
+        let shard_slices = collect_sorted_shard_slices(&self.buf, lex);
+        let rec_bytes = std::mem::size_of::<HicContact>() as u64;
+        let shard_ranges: Vec<(u32, u64, u64)> = shard_slices
+            .into_iter()
+            .map(|(sid, s, e)| (sid, (s as u64) * rec_bytes, (e - s) as u64))
+            .collect();
         let run_id = self.run_files.len();
         let dir = self.ensure_spill_dir()?.to_path_buf();
         let path = dir.join(format!("run_{run_id:05}.bin"));
@@ -320,7 +356,71 @@ impl HicContactSorter {
         w.write_all(raw_bytes)?;
         w.flush()?;
         self.run_files.push(path);
+        self.run_shard_ranges.push(shard_ranges);
         self.buf.clear();
+        Ok(())
+    }
+
+    fn reduce_runs_to_max(&mut self, max_runs: usize) -> Result<()> {
+        let mut pass_idx = 0usize;
+        let rec_bytes = std::mem::size_of::<HicContact>() as u64;
+        while self.run_files.len() > max_runs {
+            let dir = self.ensure_spill_dir()?.to_path_buf();
+            let mut next_runs = Vec::new();
+            let mut next_ranges = Vec::new();
+            let fanin = MAX_MERGE_FANIN.min(self.run_files.len().div_ceil(max_runs).max(2));
+            let mut gi = 0usize;
+            let mut off = 0usize;
+            while off < self.run_files.len() {
+                let end = (off + fanin).min(self.run_files.len());
+                let chunk = &self.run_files[off..end];
+                if chunk.len() == 1 {
+                    next_runs.push(chunk[0].clone());
+                    next_ranges.push(self.run_shard_ranges[off].clone());
+                    off = end;
+                    gi += 1;
+                    continue;
+                }
+                let out_path = dir.join(format!("merge_p{pass_idx:02}_{gi:04}.bin"));
+                let f = File::create(&out_path).map_err(|e| DrongoError::io_path(&out_path, e))?;
+                let mut w = BufWriter::with_capacity(256 * 1024, f);
+                let mut ranges: Vec<(u32, u64, u64)> = Vec::new();
+                let mut cur_sid: Option<u32> = None;
+                let mut cur_start: u64 = 0;
+                let mut cur_cnt: u64 = 0;
+                let mut total_emitted: u64 = 0;
+                let lex = &self.lex_rank;
+                merge_run_files(chunk, lex, |c| {
+                    let sid = contact_shard_id(&c, lex);
+                    if cur_sid != Some(sid) {
+                        if let Some(prev) = cur_sid {
+                            ranges.push((prev, cur_start * rec_bytes, cur_cnt));
+                        }
+                        cur_sid = Some(sid);
+                        cur_start = total_emitted;
+                        cur_cnt = 0;
+                    }
+                    w.write_all(bytemuck::bytes_of(&c))?;
+                    cur_cnt += 1;
+                    total_emitted += 1;
+                    Ok(())
+                })?;
+                if let Some(prev) = cur_sid {
+                    ranges.push((prev, cur_start * rec_bytes, cur_cnt));
+                }
+                w.flush()?;
+                for old in chunk {
+                    let _ = std::fs::remove_file(old);
+                }
+                next_runs.push(out_path);
+                next_ranges.push(ranges);
+                off = end;
+                gi += 1;
+            }
+            self.run_files = next_runs;
+            self.run_shard_ranges = next_ranges;
+            pass_idx += 1;
+        }
         Ok(())
     }
 
@@ -345,36 +445,201 @@ impl HicContactSorter {
         self.flush_run()?;
 
         // Multi-pass bounded fan-in reduction if `run_files.len() > MAX_MERGE_FANIN`
-        let mut pass_idx = 0usize;
-        while self.run_files.len() > MAX_MERGE_FANIN {
-            let dir = self.ensure_spill_dir()?.to_path_buf();
-            let mut next_runs = Vec::new();
-            for (gi, chunk) in self.run_files.chunks(MAX_MERGE_FANIN).enumerate() {
-                if chunk.len() == 1 {
-                    next_runs.push(chunk[0].clone());
-                    continue;
-                }
-                let out_path = dir.join(format!("merge_p{pass_idx:02}_{gi:04}.bin"));
-                let f = File::create(&out_path).map_err(|e| DrongoError::io_path(&out_path, e))?;
-                let mut w = BufWriter::with_capacity(256 * 1024, f);
-                merge_run_files(chunk, &self.lex_rank, |c| {
-                    w.write_all(bytemuck::bytes_of(&c))?;
-                    Ok(())
-                })?;
-                w.flush()?;
-                for old in chunk {
-                    let _ = std::fs::remove_file(old);
-                }
-                next_runs.push(out_path);
-            }
-            self.run_files = next_runs;
-            pass_idx += 1;
-        }
+        self.reduce_runs_to_max(MAX_MERGE_FANIN)?;
 
         // Final streaming k-way merge (`<= 64` open files) directly into caller!
         merge_run_files(&self.run_files, &self.lex_rank, on_contact)?;
         Ok(())
     }
+
+    /// Execute Phase 2 in parallel across strictly ordered, zero-cross-duplicate
+    /// `3 * lex_rank[chrom1] + {0, 1, 2}` shards (ordering `r2 < r1`, `r2 == r1`, `r2 > r1`).
+    /// Returns `(shard_id, R)` in exact ascending `shard_id` order — guaranteed 100% deterministic
+    /// across `-t 1`..`-t 64` and identical between in-memory and forced multi-run spill modes.
+    pub fn finish_sharded_parallel<R, F>(&mut self, process_shard: F) -> Result<Vec<(u32, R)>>
+    where
+        R: Send,
+        F: Fn(u32, ShardContactStream<'_>) -> Result<R> + Sync,
+    {
+        // Fast path: everything fits in memory -> zero spill I/O!
+        if self.run_files.is_empty() {
+            if self.buf.is_empty() {
+                return Ok(Vec::new());
+            }
+            let lex = &self.lex_rank;
+            self.buf.par_sort_unstable_by_key(|c| c.sort_key(lex));
+            let slices = collect_sorted_shard_slices(&self.buf, lex);
+            let buf_ref: &[HicContact] = &self.buf;
+            let out: Result<Vec<(u32, R)>> = slices
+                .into_par_iter()
+                .map(|(sid, s, e)| {
+                    let r = process_shard(sid, ShardContactStream::Slice(&buf_ref[s..e]))?;
+                    Ok((sid, r))
+                })
+                .collect();
+            return out;
+        }
+
+        // Spill tail buffer and reduce runs to <= MAX_SHARD_RUNS so open FDs stay tightly bounded
+        self.flush_run()?;
+        self.reduce_runs_to_max(MAX_SHARD_RUNS)?;
+
+        type ShardSpillRanges = Vec<(PathBuf, u64, u64)>;
+        let mut by_shard: BTreeMap<u32, ShardSpillRanges> = BTreeMap::new();
+        for (ri, ranges) in self.run_shard_ranges.iter().enumerate() {
+            let path = &self.run_files[ri];
+            for &(sid, off, cnt) in ranges {
+                if cnt > 0 {
+                    by_shard.entry(sid).or_default().push((path.clone(), off, cnt));
+                }
+            }
+        }
+        let shard_jobs: Vec<(u32, ShardSpillRanges)> = by_shard.into_iter().collect();
+        let lex_ref: &[u16] = &self.lex_rank;
+        // Keep simultaneous open FDs <= 128 across all parallel shard workers (macOS safe!)
+        let fds_per_shard = self.run_files.len() + 2;
+        let max_concurrent_shards = (128 / fds_per_shard).max(1);
+        let mut results: Vec<(u32, R)> = Vec::with_capacity(shard_jobs.len());
+        for batch in shard_jobs.chunks(max_concurrent_shards) {
+            let batch_res: Result<Vec<(u32, R)>> = batch
+                .par_iter()
+                .map(|(sid, ranges)| {
+                    let r = process_shard(
+                        *sid,
+                        ShardContactStream::SpillRanges {
+                            ranges,
+                            lex_rank: lex_ref,
+                        },
+                    )?;
+                    Ok((*sid, r))
+                })
+                .collect();
+            results.extend(batch_res?);
+        }
+        Ok(results)
+    }
+}
+
+/// Find contiguous `(shard_id, start_idx, end_idx)` ranges inside a sorted `HicContact` slice
+/// in `O(num_shards * log N)` via `partition_point`.
+fn collect_sorted_shard_slices(buf: &[HicContact], lex_rank: &[u16]) -> Vec<(u32, usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let sid = contact_shard_id(&buf[pos], lex_rank);
+        let rel = buf[pos..].partition_point(|c| contact_shard_id(c, lex_rank) == sid);
+        let end = pos + rel;
+        out.push((sid, pos, end));
+        pos = end;
+    }
+    out
+}
+
+/// Ordered stream of all contacts belonging to one `3 * lex_rank[chrom1] + {0, 1, 2}` shard.
+pub enum ShardContactStream<'a> {
+    Slice(&'a [HicContact]),
+    SpillRanges {
+        ranges: &'a [(PathBuf, u64, u64)],
+        lex_rank: &'a [u16],
+    },
+}
+
+impl<'a> ShardContactStream<'a> {
+    pub fn for_each_contact(
+        self,
+        mut on_contact: impl FnMut(HicContact) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            ShardContactStream::Slice(sl) => {
+                for &c in sl {
+                    on_contact(c)?;
+                }
+                Ok(())
+            }
+            ShardContactStream::SpillRanges { ranges, lex_rank } => {
+                merge_shard_ranges(ranges, lex_rank, on_contact)
+            }
+        }
+    }
+}
+
+struct RangeRunReader {
+    reader: BufReader<File>,
+    remaining: u64,
+}
+
+impl RangeRunReader {
+    fn open(path: &Path, byte_offset: u64, count: u64) -> Result<Self> {
+        let mut f = File::open(path).map_err(|e| DrongoError::io_path(path, e))?;
+        if byte_offset > 0 {
+            f.seek(SeekFrom::Start(byte_offset))
+                .map_err(|e| DrongoError::io_path(path, e))?;
+        }
+        Ok(Self {
+            reader: BufReader::with_capacity(MERGE_READ_BUF_BYTES, f),
+            remaining: count,
+        })
+    }
+
+    fn next_contact(&mut self) -> Result<Option<HicContact>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let mut raw = [0u8; std::mem::size_of::<HicContact>()];
+        let mut filled = 0usize;
+        while filled < raw.len() {
+            let n = self.reader.read(&mut raw[filled..])?;
+            if n == 0 {
+                return Err(DrongoError::InvalidParam(
+                    "truncated temporary Hi-C shard range".into(),
+                ));
+            }
+            filled += n;
+        }
+        self.remaining -= 1;
+        Ok(Some(*bytemuck::from_bytes::<HicContact>(&raw)))
+    }
+}
+
+fn merge_shard_ranges(
+    ranges: &[(PathBuf, u64, u64)],
+    lex_rank: &[u16],
+    mut emit: impl FnMut(HicContact) -> Result<()>,
+) -> Result<()> {
+    if ranges.len() == 1 {
+        let (ref p, off, cnt) = ranges[0];
+        let mut rr = RangeRunReader::open(p, off, cnt)?;
+        while let Some(c) = rr.next_contact()? {
+            emit(c)?;
+        }
+        return Ok(());
+    }
+    let mut readers: Vec<RangeRunReader> = Vec::with_capacity(ranges.len());
+    let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(ranges.len());
+    for (ri, (p, off, cnt)) in ranges.iter().enumerate() {
+        let mut rr = RangeRunReader::open(p, *off, *cnt)?;
+        if let Some(c) = rr.next_contact()? {
+            let key = c.sort_key(lex_rank);
+            heap.push(HeapItem {
+                contact: c,
+                run_idx: ri,
+                key,
+            });
+        }
+        readers.push(rr);
+    }
+    while let Some(top) = heap.pop() {
+        emit(top.contact)?;
+        if let Some(next_c) = readers[top.run_idx].next_contact()? {
+            let key = next_c.sort_key(lex_rank);
+            heap.push(HeapItem {
+                contact: next_c,
+                run_idx: top.run_idx,
+                key,
+            });
+        }
+    }
+    Ok(())
 }
 
 struct RunReader {
@@ -596,34 +861,66 @@ impl PairsGzWriter {
         })
     }
 
-    pub fn write_contact(&mut self, c: &HicContact) -> Result<()> {
-        use std::fmt::Write as _;
-        let c1 = &self.chrom_names[c.chrom1 as usize];
-        let c2 = &self.chrom_names[c.chrom2 as usize];
+    #[inline]
+    fn push_u32_ascii(dst: &mut Vec<u8>, mut n: u32) {
+        let mut tmp = [0u8; 10];
+        let mut i = 10usize;
+        loop {
+            i -= 1;
+            tmp[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        dst.extend_from_slice(&tmp[i..]);
+    }
+
+    #[inline]
+    pub fn format_contact_into(
+        chrom_names: &[String],
+        emit_alleles: bool,
+        c: &HicContact,
+        dst: &mut Vec<u8>,
+    ) {
+        let c1 = chrom_names[c.chrom1 as usize].as_bytes();
+        let c2 = chrom_names[c.chrom2 as usize].as_bytes();
         let p1 = c.pos1.saturating_add(1); // 1-based 4DN `.pairs` coordinate!
         let p2 = c.pos2.saturating_add(1);
-        let s1 = if c.strand1_rc() { '-' } else { '+' };
-        let s2 = if c.strand2_rc() { '-' } else { '+' };
-        let pt = c.pair_type_enum().as_str();
+        let s1 = if c.strand1_rc() { b'-' } else { b'+' };
+        let s2 = if c.strand2_rc() { b'-' } else { b'+' };
+        let pt = c.pair_type_enum().as_str().as_bytes();
 
-        // Format directly into a small stack/scratch String and push bytes
-        let mut line = String::with_capacity(96);
-        if self.emit_alleles {
-            let a1 = allele_char(c.allele1());
-            let a2 = allele_char(c.allele2());
-            let _ = writeln!(
-                line,
-                ".\t{c1}\t{p1}\t{c2}\t{p2}\t{s1}\t{s2}\t{pt}\t{}\t{}\t{a1}\t{a2}",
-                c.mapq1, c.mapq2
-            );
-        } else {
-            let _ = writeln!(
-                line,
-                ".\t{c1}\t{p1}\t{c2}\t{p2}\t{s1}\t{s2}\t{pt}\t{}\t{}",
-                c.mapq1, c.mapq2
-            );
+        dst.reserve(c1.len() + c2.len() + 48);
+        dst.extend_from_slice(b".\t");
+        dst.extend_from_slice(c1);
+        dst.push(b'\t');
+        Self::push_u32_ascii(dst, p1);
+        dst.push(b'\t');
+        dst.extend_from_slice(c2);
+        dst.push(b'\t');
+        Self::push_u32_ascii(dst, p2);
+        dst.push(b'\t');
+        dst.push(s1);
+        dst.push(b'\t');
+        dst.push(s2);
+        dst.push(b'\t');
+        dst.extend_from_slice(pt);
+        dst.push(b'\t');
+        Self::push_u32_ascii(dst, c.mapq1 as u32);
+        dst.push(b'\t');
+        Self::push_u32_ascii(dst, c.mapq2 as u32);
+        if emit_alleles {
+            dst.push(b'\t');
+            dst.push(allele_char(c.allele1()) as u8);
+            dst.push(b'\t');
+            dst.push(allele_char(c.allele2()) as u8);
         }
-        self.buf.extend_from_slice(line.as_bytes());
+        dst.push(b'\n');
+    }
+
+    pub fn write_contact(&mut self, c: &HicContact) -> Result<()> {
+        Self::format_contact_into(&self.chrom_names, self.emit_alleles, c, &mut self.buf);
         self.written_contacts += 1;
 
         if self.buf.len() >= PAIRS_BGZF_BATCH_BYTES {
@@ -639,6 +936,101 @@ impl PairsGzWriter {
             self.buf.clear();
         }
         self.bgzf.finish()?;
+        Ok(self.written_contacts)
+    }
+
+    /// Assemble a standard SAMv1 BGZF 4DN `.pairs.gz` from pre-compressed shard BGZF files
+    /// (zero recompression; strictly concatenates header BGZF block + ordered shard blocks + EOF).
+    pub fn assemble_from_bgzf_shards(
+        out_path: &Path,
+        didx: &MmapDidx,
+        emit_alleles: bool,
+        keep_chrm: bool,
+        shard_paths: &[PathBuf],
+    ) -> Result<()> {
+        let mut header = String::with_capacity(4096);
+        header.push_str("## pairs format v1.0.0\n");
+        header.push_str("#sorted: chr1-chr2-pos1-pos2\n");
+        header.push_str("#shape: upper triangle\n");
+        for c in didx.chroms() {
+            let name = didx.get_str(c.name);
+            if !c.is_spikein() && (keep_chrm || !c.is_chrm()) {
+                header.push_str(&format!("#chromsize: {name} {}\n", c.length));
+            }
+        }
+        if emit_alleles {
+            header.push_str(
+                "#columns: readID chr1 pos1 chr2 pos2 strand1 strand2 pair_type mapq1 mapq2 allele1 allele2\n",
+            );
+        } else {
+            header.push_str(
+                "#columns: readID chr1 pos1 chr2 pos2 strand1 strand2 pair_type mapq1 mapq2\n",
+            );
+        }
+
+        let f = File::create(out_path).map_err(|e| DrongoError::io_path(out_path, e))?;
+        let mut out = BufWriter::with_capacity(1024 * 1024, f);
+        for chunk in header.as_bytes().chunks(BGZF_MAX_BLOCK_SIZE) {
+            let blk = compress_bgzf_block(chunk, Compression::fast())?;
+            out.write_all(&blk)?;
+        }
+        for sp in shard_paths {
+            let mut sf = File::open(sp).map_err(|e| DrongoError::io_path(sp, e))?;
+            std::io::copy(&mut sf, &mut out)?;
+        }
+        out.write_all(&BGZF_EOF_BLOCK)?;
+        out.flush()?;
+        Ok(())
+    }
+}
+
+/// Per-shard BGZF writer for parallel Phase 2: formats contacts zero-allocation and writes
+/// raw SAMv1 BGZF blocks (without trailing EOF) directly to a temp file for zero-recompression concat.
+pub struct PairsShardWriter<'a> {
+    out: BufWriter<File>,
+    buf: Vec<u8>,
+    chrom_names: &'a [String],
+    emit_alleles: bool,
+    pub written_contacts: u64,
+}
+
+impl<'a> PairsShardWriter<'a> {
+    pub fn create(path: &Path, chrom_names: &'a [String], emit_alleles: bool) -> Result<Self> {
+        let f = File::create(path).map_err(|e| DrongoError::io_path(path, e))?;
+        Ok(Self {
+            out: BufWriter::with_capacity(256 * 1024, f),
+            buf: Vec::with_capacity(BGZF_MAX_BLOCK_SIZE + 512),
+            chrom_names,
+            emit_alleles,
+            written_contacts: 0,
+        })
+    }
+
+    #[inline]
+    pub fn write_contact(&mut self, c: &HicContact) -> Result<()> {
+        PairsGzWriter::format_contact_into(self.chrom_names, self.emit_alleles, c, &mut self.buf);
+        self.written_contacts += 1;
+        if self.buf.len() >= BGZF_MAX_BLOCK_SIZE {
+            let blk = compress_bgzf_block(&self.buf[..BGZF_MAX_BLOCK_SIZE], Compression::fast())?;
+            self.out.write_all(&blk)?;
+            let rem = self.buf.len() - BGZF_MAX_BLOCK_SIZE;
+            if rem > 0 {
+                self.buf.copy_within(BGZF_MAX_BLOCK_SIZE.., 0);
+            }
+            self.buf.truncate(rem);
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<u64> {
+        if !self.buf.is_empty() {
+            for chunk in self.buf.chunks(BGZF_MAX_BLOCK_SIZE) {
+                let blk = compress_bgzf_block(chunk, Compression::fast())?;
+                self.out.write_all(&blk)?;
+            }
+            self.buf.clear();
+        }
+        self.out.flush()?;
         Ok(self.written_contacts)
     }
 }
@@ -864,6 +1256,54 @@ mod tests {
             }
             prev_key = Some(k);
         }
+
+        // 4. Verify parallel `3 * lex_rank[chrom1] + {0, 1, 2}`-sharded Phase 2 (both in-memory and forced 20+ spill runs)
+        //    produces 100% identical decompressed `.pairs` AND identical raw BGZF bytes across `-t 1` vs `-t 4`!
+        let run_sharded = |name: &str, max_recs: usize, threads: usize| -> (Vec<u8>, String) {
+            let mut s = HicContactSorter::with_max_records(&didx, &dir.path().join(name), max_recs);
+            for &c in &raw {
+                s.push(c).unwrap();
+            }
+            let sdir = s.ensure_temp_dir().unwrap();
+            let cnames: Vec<String> = didx.chroms().iter().map(|c| didx.get_str(c.name).to_owned()).collect();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let res = pool
+                .install(|| {
+                    s.finish_sharded_parallel(|sid, stream| {
+                        let mut d = HicWobbleDeduper::new(3);
+                        let sp = sdir.join(format!("sh_{sid:05}.bgzf"));
+                        let mut pw = PairsShardWriter::create(&sp, &cnames, true)?;
+                        stream.for_each_contact(|c| {
+                            if d.observe_sorted(&c) {
+                                pw.write_contact(&c)?;
+                            }
+                            Ok(())
+                        })?;
+                        let w = pw.finish()?;
+                        Ok(if w > 0 { Some(sp) } else { None })
+                    })
+                })
+                .unwrap();
+            let shard_paths: Vec<PathBuf> = res.into_iter().filter_map(|(_, p)| p).collect();
+            let out_p = dir.path().join(format!("{name}.pairs.gz"));
+            PairsGzWriter::assemble_from_bgzf_shards(&out_p, &didx, true, false, &shard_paths).unwrap();
+            let raw_gz = std::fs::read(&out_p).unwrap();
+            let mut dec = String::new();
+            MultiGzDecoder::new(File::open(&out_p).unwrap())
+                .read_to_string(&mut dec)
+                .unwrap();
+            (raw_gz, dec)
+        };
+        let (gz_mem1, dec_mem1) = run_sharded("sh_mem_t1", 100_000, 1);
+        let (gz_mem4, dec_mem4) = run_sharded("sh_mem_t4", 100_000, 4);
+        let (gz_sp1, dec_sp1) = run_sharded("sh_sp_t1", 60, 1);
+        let (gz_sp4, dec_sp4) = run_sharded("sh_sp_t4", 60, 4);
+        assert_eq!(dec_mem1, txt, "in-memory sharded Phase 2 must match serial .pairs byte-for-byte");
+        assert_eq!(dec_sp1, txt, "forced-spill sharded Phase 2 must match serial .pairs byte-for-byte");
+        assert_eq!(gz_mem1, gz_mem4, "in-memory sharded BGZF .pairs.gz must be bit-identical -t 1 vs -t 4");
+        assert_eq!(gz_sp1, gz_sp4, "forced-spill sharded BGZF .pairs.gz must be bit-identical -t 1 vs -t 4");
+        assert_eq!(gz_mem1, gz_sp1, "in-memory and forced-spill sharded BGZF .pairs.gz must be bit-identical");
+        assert_eq!(dec_mem4, dec_sp4);
     }
 
     #[test]

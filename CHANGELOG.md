@@ -2,6 +2,20 @@
 
 All notable changes to Drongo are documented in this file.
 
+## v0.5.1
+
+- **Synced to `genomics-rs 0.4.6` (`genomics-core`, `genomics-qc`, `genomics-anno`):** inherits native auto-detected `ParallelBgzfReader` (shared `OnceLock` pool + `ISIZE <= 65,536` OOM guard) and deterministic parallel multi-lane `PairedFastqReader` (`2..=8` matched R1/R2 lane pairs).
+- **Capture Hi-C / Promoter Capture Hi-C / RCMC (`--bait-bed`, `--bait-pad`, `--keep-on-bait-only`):**
+  - Added `BaitIntervalIndex` (`Arc`-shared merged per-chromosome intervals, `O(log N)` streaming anchor overlap, and `InvalidParam` guard on empty or unmatched-contig bait BEDs), appending 10 capture QC rows (`Bait_Regions`, `Bait_Total_bp`, `Bait_Pad_bp`, `Bait_Regions_Covered`, `On_Bait_Pairs`, `Bait_Bait_Pairs`, `Bait_Other_Pairs`, `Off_Bait_Pairs`, `Capture_Efficiency_Pct`, `Pairs_Filtered_To_Baits`) to `.hic_qc.tsv`.
+  - Automatically skips un-normalized genome-wide CNV and inter-chromosomal `trans_hubs` calling when `--bait-bed` is supplied while keeping DepMap auth, DNA sex, microbial/vector QC, and optional `--keep-on-bait-only` `.pairs.gz` filtering active.
+- **64-core 3D Hi-C / Micro-C scaling (`drongo-core`):**
+  - Scaled `wave_chunks` dynamically `(n_threads / 4).clamp(4, 16)`, added deterministic parallel multi-lane SE gzip decompression (`2..=8` lanes), zero-alloc `PairsGzWriter::format_contact_into`, and parallel `3 * lex_rank[chrom1] + {0, 1, 2}`-sharded Phase 2 merge/dedup/BGZF assembly (`HicContactSorter::finish_sharded_parallel`, `PairsShardWriter`, `PairsGzWriter::assemble_from_bgzf_shards`) with `Mutex`-merged commutative accumulators eliminating `O(num_shards)` peak RAM while preserving 100% bit-exact raw `.pairs.gz` determinism across `-t 1 == -t 4` and in-memory == forced spill.
+- **Micro-C / MNase 9-state CNV hardening (`drongo-core::cnv`):**
+  - Upgraded `estimate_log2r_sigma` to multi-scale lags (`1`, `10`, `25` bins, gated on `chrom_len >= 4 * lag`) so 1–5 Mb MNase A/B compartment autocorrelation no longer collapses `sigma` to `0.120` and shatters neutral arms (`1,027 -> 402` segments on live A-673 Micro-C).
+  - Replaced symmetric wide `eff_sigma` on `HomDel`/`AmpHigh` with continuous asymmetric split-normal tails (widening only the outward extreme tail), merged `hom_alt_snps` on pure-LOH segments, decoupled `err_lr` (`0.06`) and `err_baf` (`0.35`) caps in `estimate_purity_ploidy`, gated `wgd_odd_w` on `baf_imb`, strengthened `homdel_pen`, and enforced arm-level majority/CN consistency for extreme arm labels (`HomDel`/`Amp_High`).
+- **Full-depth `3.266B`-read ENCODE Ultima A-673 Micro-C validation (`ENCSR455KLX`):**
+  - Validated zero-BAM on 3.266B SE Ultima reads (`1.539B` unique valid contacts, `Cis` within `0.19%` [`1.186B` vs `1.184B`] and `Cis >= 20 kb` within `0.48%` [`649.0M` vs `645.9M`] of official ENCODE `ENCFF012EDN` without ENCODE's `821.3 GB` BAM; `EWSR1::FLI1` `30.9×`, focal `CDKN2A` HomDel `Est_CN = 0.00`, `A-673` `LOD = 3,412.85` / `99.13%` concordance / `0/4,688` opp-hom).
+
 ## v0.5.0
 
 - **Native single-end chimeric 3D Hi-C / Micro-C / HiChIP (`drongo-align`, `drongo-core`, `drongo-cli`):**

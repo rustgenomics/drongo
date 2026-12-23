@@ -98,6 +98,13 @@ pub struct ProfileConfig {
     pub emit_allele_pairs: bool,
     /// In-memory contact buffer cap (MB) before spilling sorted runs to disk (default `2048`).
     pub max_hic_mem_mb: usize,
+    /// Optional Capture Hi-C / PCHi-C / RCMC bait BED (`plain` or `.gz`) for capture efficiency QC
+    /// and automatic uniform-background CNV/trans-hub guardrails.
+    pub bait_bed: Option<PathBuf>,
+    /// Optional symmetric padding (bp) applied to `--bait-bed` intervals (default `0`).
+    pub bait_pad: u32,
+    /// When `bait_bed` is set, emit only contacts with >= 1 anchor overlapping a bait into `.pairs.gz`.
+    pub keep_on_bait_only: bool,
     pub align: AlignConfig,
 }
 
@@ -153,6 +160,9 @@ impl ProfileConfig {
             emit_pairs: is_3d,
             emit_allele_pairs: false,
             max_hic_mem_mb: 2048,
+            bait_bed: None,
+            bait_pad: 0,
+            keep_on_bait_only: false,
             align,
         }
     }
@@ -895,9 +905,9 @@ pub fn run_profile(didx: &MmapDidx, cfg: &ProfileConfig) -> Result<ProfileOutput
     let str_idx = StrProfilerIndex::from_didx(didx);
 
     let n_threads = rayon::current_num_threads().max(1);
-    // With ALIGN_SUB_CHUNK = 512, 4 chunks/wave = 64 Rayon tasks/wave (4x oversubscription @ -t 16),
-    // triple-buffered (`3 x 4 = 12` chunks total = same RAM as `2 x 6` while staying 2 waves ahead!)
-    let wave_chunks = 4usize;
+    // Scale chunks/wave with thread count (`4` on <=16 cores = 64 tasks/wave; `16` on 64 cores = 256 tasks/wave)
+    // so every core gets ~4 balanced 512-pair sub-chunks per wave without straggler tail stalls.
+    let wave_chunks = (n_threads / 4).clamp(4, 16);
     let store_umis = cfg.umi_mode != UmiMode::None;
 
     let mut merge_state = MergeState {
