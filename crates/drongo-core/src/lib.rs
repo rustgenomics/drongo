@@ -17,6 +17,7 @@ pub mod hic_dedup;
 pub mod hic_pipeline;
 pub mod hic_qc;
 pub mod hic_sv;
+pub mod merge_pairs;
 pub mod microbial;
 pub mod pipeline;
 pub mod str_profiler;
@@ -62,6 +63,7 @@ pub use hic_qc::{
     write_hic_qc_reports, BaitCaptureQc, BaitIntervalIndex, HicQcAccum, HicQcReport,
 };
 pub use hic_sv::{write_trans_hubs_tsv, TransHubCall, TransSvMatrix};
+pub use merge_pairs::{run_merge_pairs, MergePairsConfig, MergePairsReport};
 pub use microbial::{
     build_microbial_screen, builtin_microbial_panel, builtin_microbial_screen,
     default_classify_spikein, summarize_microbial, write_microbial_tsv, MicrobialAccum,

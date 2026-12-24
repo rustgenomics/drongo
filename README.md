@@ -16,7 +16,7 @@ Drongo processes ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, Micro-C, HiChIP, an
 
 ## Overview
 
-Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.5.1** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **6–13× less dirty RAM** than `chromap` (even while emitting live BigWig tracks):
+Conventional chromatin and Hi-C workflows chain 8–10 separate tools and write tens of gigabytes of temporary BAM files. **Drongo v0.5.2** aligns, deduplicates, runs QC, and extracts genomic signals in a single pass from FASTQ while using **6–13× less dirty RAM** than `chromap` (even while emitting live BigWig tracks):
 
 - **Analysis-ready outputs:** coordinate-sorted BGZF `.fragments.bed.gz`, 4DN `.pairs.gz`, and optional CPM- or spike-in-normalized `.bedGraph.gz` / BigWig v4 `.bw` tracks.
 - **Peak-caller-free `Signal_QC_Status`:** automatic assay-aware enrichment and background QC (`Top500_SNR`, CNV-/amplicon-detrended `Detrended_JSD`, ChIP-only `ChIP_NSC`/`ChIP_RSC`, and `Top500_Promoter_Frac` open-chromatin leakage check) with declared `--assay input`/`igg` controls marked `Control_Exempt`, optional `--fail-on-bad-qc` CI gating (exit code `2` after writing all outputs), and paired Target-vs-IgG/Input equivalence in `drongo compare`.
@@ -90,6 +90,7 @@ Reproducible via [`scripts/calibrate_signal_qc_encode.sh`](scripts/calibrate_sig
    - Chimeric ligation-junction aligner supporting both paired-end (`-1`/`-2`/`--interleaved`) and **single-end chimeric reads** (`-1` only, e.g., Ultima Genomics UG 100 intact Hi-C / Micro-C) with `pairtools parse2 --single-end --report-orientation pair` strand symmetry, `--se-pair-pos junction|outer` (default `junction` for variable-length SE dedup), collinear internal-indel collapse, and unligated SE read harvesting for CNV/sex/DepMap SNPs.
    - Walk policies (`5unique`, `5any`, `all`, `mask`), bounded-RAM external merge sort (`--max-hic-mem-mb 2048`), parallel `3 * lex_rank[chrom1] + {0, 1, 2}`-sharded Phase 2 `±wobble` 2D dedup and BGZF assembly (`--hic-dedup-wobble 3`), and concurrent multi-lane gzip/BGZF decompression.
    - **Capture Hi-C / Promoter Capture Hi-C / RCMC:** pass `--bait-bed <baits.bed[.gz]>` (with `--bait-pad 500` and optional `--keep-on-bait-only`) to emit 10 bait-capture QC rows (`On_Bait_Pairs`, `Bait_Bait_Pairs`, `Bait_Other_Pairs`, `Capture_Efficiency_Pct`, `Bait_Regions_Covered`) in `.hic_qc.tsv`, optionally filter `.pairs.gz` to on-bait contacts, and automatically disable un-normalized genome-wide CNV/`trans_hubs` calling.
+   - **Fast 4DN Replicate Pooling (`drongo merge-pairs`):** bounded-RAM (`~50 MiB`), bit-deterministic (`-t 1 == -t 8`) parallel BGZF k-way merger (`22–33M pairs/s` on Apple Silicon) for pooling biological replicates (`--dedup` off by default) or deduplicating technical lanes (`--dedup --hic-dedup-wobble 3`) directly into valid 4DN v1.0.0 BGZF `.pairs.gz` (validates `#chromsize:`, `#columns:` including `chr1`/`chrom1` & `allele1`/`allele2`, and strict ASCII-lex sort order).
    - Emits 4DN BGZF `.pairs.gz` (optional WASP `allele1`/`allele2` tags via `--emit-allele-pairs`), `.hic_qc.tsv`, `.ps_curve.tsv`, and `.trans_hubs.tsv` alongside sex, CNV, variant, STR, and DepMap QC.
 
 3. **Built-In Forensic QC, Zero-Index `qc` & Companion `.gann v1` Databases (`qc`, `build-db`, `inspect-db`, `cohort-qc`)**
@@ -203,6 +204,10 @@ drongo profile -t 16 \
   --keep-on-bait-only \
   -1 pchic_R1.fastq.gz -2 pchic_R2.fastq.gz \
   -o results/PCHIC_SAMPLE
+
+# 5d. Pool biological replicate 4DN .pairs.gz (default: --dedup off) or dedup technical lanes (--dedup)
+drongo merge-pairs -t 8 rep1.pairs.gz rep2.pairs.gz rep3.pairs.gz -o results/POOLED.pairs.gz
+drongo merge-pairs -t 8 --dedup --hic-dedup-wobble 3 lane1.pairs.gz lane2.pairs.gz -o results/MERGED_TECH.pairs.gz
 
 # 6. Disable built-in forensic QC when you only want alignments/tracks
 drongo profile -t 16 -x grch38.didx --no-qc -1 r1.fq.gz -2 r2.fq.gz -o results/FAST_ONLY

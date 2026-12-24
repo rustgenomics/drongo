@@ -6,7 +6,7 @@ description: >-
   and sample authentication directly from bulk short-read ATAC-seq, CUT&RUN, CUT&Tag,
   ChIP-seq, Hi-C, or low-pass DNA/Input/IgG FASTQs with Drongo (`drongo index`,
   `drongo inspect-index`, `drongo build-db`, `drongo inspect-db`, `drongo profile`,
-  `drongo qc`, `drongo str-merge`, `drongo cohort-qc`, `drongo compare`): emitting coordinate-sorted
+  `drongo merge-pairs`, `drongo qc`, `drongo str-merge`, `drongo cohort-qc`, `drongo compare`): emitting coordinate-sorted
   BGZF .fragments.bed.gz, 4DN .pairs.gz (with ±wobble 2D dedup, P(s) decay, and
   translocation / ecDNA trans-hub calling), and CPM or spike-in-normalized .bedGraph.gz /
   BigWig v4 .bw tracks (feeding lanceotron-rs, MACS3, SEACR, cooler, or rusty-hiccups),
@@ -19,7 +19,7 @@ description: >-
 
 # Drongo Zero-BAM Chromatin & 3D-Genome Workflow
 
-**Drongo** (`v0.5.1`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
+**Drongo** (`v0.5.2`) is a pure-Rust (`#![forbid(unsafe_code)]`, zero external runtime binaries, zero direct `memmap2`), single-pass, zero-BAM profiler and sample authenticator for short-read chromatin and 3D-genome sequencing, with strict bitwise determinism across thread counts (`-t 1 == -t 8 == -t 16`).
 
 ## Scope & Tool Selection
 
@@ -172,9 +172,24 @@ sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progres
 - **Sequencing platform preset:** `--platform illumina|ultima` (default `illumina`; aliases `ug100`/`ug`/`solaris`). `--platform ultima` sets `gap_open=-4`, enables clipped Gotoh homopolymer bridging, disables Wave-0 adapter/poly-G trimming and 18-locus STRs by default, and tightens homopolymer indel filtering while preserving SNV, WASP, CNV, sex, and DepMap auth sensitivity.
 - **3D Hi-C options:** supports paired-end (`-1`/`-2`/`--interleaved`), single-end chimeric (`-1` only), and Capture Hi-C / PCHi-C / RCMC inputs; `--walks-policy 5unique|5any|all|mask`, `--se-pair-pos junction|outer` (default `junction` for SE variable-length dedup), `--hic-dedup-wobble 3`, `--emit-allele-pairs` (requires `-d`), `--max-hic-mem-mb 2048`, `--no-pairs`, plus `--bait-bed <bed[.gz]>`, `--bait-pad 500`, and `--keep-on-bait-only` (emits 10 bait-capture QC rows in `.hic_qc.tsv`, rejects empty/unmatched BEDs, and automatically skips un-normalized CNV/`trans_hubs`).
 
-## 4. Cross-Assay Cohort QC, STR Pooling & Paired Compare
+### High-Depth 3D (`hic` / `microc`) Scaling on AWS Graviton Spot
+
+For billion-read Micro-C / Hi-C cohorts on `us-east-1` Graviton4 Spot (`c8gd.16xlarge`, 64 vCPU, 128 GiB RAM, local NVMe):
+
+- **Raise `--max-hic-mem-mb` (`32768`–`49152` single-job; `24576` per job at 2× concurrency):** eliminates ~20 unnecessary NVMe spill/merge passes on `1.0–1.5B`-pair libraries (vs. the `2048` MiB default).
+- **Zero-quality `--fasta` pipe for non-human / pure-3D runs (`~30–40%` faster):** `PairedFastqReader` auto-sniffs interleaved FASTA, and 3D alignment ignores base qualities. Stream `sracha fastq RUN.sra --fasta --split interleaved -t 4 -Z --no-progress | drongo profile --assay microc --no-qc --no-variants --no-str --no-wasp --interleaved -1 - ...` for mouse (`mm10`) or pure-3D runs (skips SRA `QUALITY` decoding, halves pipe bandwidth, and bypasses Pass-1 dedup gating). **Keep FASTQ qualities** for human runs needing DepMap auth, WASP allele pairs, or variant calling.
+- **2× concurrent jobs (`-t 32` each) + overlapped I/O:** run two `sracha -t 4 | drongo -t 32` pipelines per 64-vCPU node to saturate both stdin pipes and all cores, while overlapping the next run's `aws s3 cp` and the previous run's `bgzip -@ 8 -t` (never single-threaded `gzip -t`) + S3 checkpoint upload in the background.
+- **Horizontal Spot scaling:** schedule `>1B`-read stragglers on dedicated Spot nodes at `t = 0` (~same dollar cost, ~2.5× shorter wall clock); always merge multi-lane technical replicates of the same library inside one `drongo profile` stream so cross-lane PCR duplicates are deduplicated properly.
+
+## 4. Replicate `.pairs.gz` Pooling, Cohort QC, STR Pooling & Paired Compare
 
 ```bash
+# Pool sorted 4DN .pairs/.pairs.gz biological replicates (~22–33M pairs/s, ~50 MiB flat RAM, -t 1 == -t 8 bit-exact)
+drongo merge-pairs -t 8 rep1.pairs.gz rep2.pairs.gz rep3.pairs.gz -o results/POOLED.pairs.gz
+
+# Merge & deduplicate technical sequencing lanes with ±3 bp non-transitive 2D wobble dedup
+drongo merge-pairs -t 8 --dedup --hic-dedup-wobble 3 lane1.pairs.gz lane2.pairs.gz -o results/MERGED_TECH.pairs.gz
+
 # 4-way cross-assay donor kinship & QC across Drongo, Loris, Langur, and Spurfowl
 drongo cohort-qc \
   -i results/atac/ results/hic/ results/loris/ results/langur/ results/spurfowl/ \

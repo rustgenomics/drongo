@@ -2,6 +2,14 @@
 
 All notable changes to Drongo are documented in this file.
 
+## v0.5.2
+
+- **Native parallel 4DN `.pairs.gz` merger (`drongo merge-pairs`, `drongo-core::merge_pairs`):**
+  - Added `drongo merge-pairs <INPUTS...> -o <OUT.pairs.gz> [-t N] [--dedup] [--hic-dedup-wobble 3]` in pure Rust (`#![forbid(unsafe_code)]`) for pooling biological replicates (`--dedup` OFF by default) or deduplicating technical sequencing lanes (`--dedup`, reusing `HicWobbleDeduper` with `±wobble` non-transitive greedy 2D dedup and `UU > UR/RU > WW` + `MAPQ` priority).
+  - Strictly validates `#chromsize:` (chromosome set & lengths), `#columns:` schema parity (supporting `chr1`/`chr2` and `chrom1`/`chrom2` aliases plus optional `allele1`/`allele2` or extra columns preserved verbatim), `#sorted: chr1-chr2-pos1-pos2`, and per-input ascending ASCII-lex sort order (`"chr1" < "chr10" < "chr2"`), cleaning up partial outputs on error.
+  - Streams inputs via auto-detected `ParallelBgzfReader` / `MultiGzDecoder` / plain `File` into zero-allocation `256 KiB` slab batches (`PairsBatch::default()` recycling) and writes valid SAMv1 BGZF `.pairs.gz` with EOF marker via 4 MiB parallel `BgzfWriter::write_all_parallel`, delivering **`22–33M pairs/s`** at **`~50 MiB` flat RAM** on real GRCh38 Micro-C `.pairs.gz` inputs with **100% SHA-256 bit-identity across `-t 1` and `-t 8`**.
+- **Tests & Docs:** Added 5 unit/CLI integration tests (ASCII-lex order, `chrom1`/`chrom2` alias, bio-rep no-dedup, `--dedup` priority & `allele1`/`allele2`, mismatched header/unsorted rejection, `gzip -t`, and `-t 1 == -t 8` bit-identity) and updated `README.md` and `.agents/skills/drongo/SKILL.md`.
+
 ## v0.5.1
 
 - **Synced to `genomics-rs 0.4.6` (`genomics-core`, `genomics-qc`, `genomics-anno`):** inherits native auto-detected `ParallelBgzfReader` (shared `OnceLock` pool + `ISIZE <= 65,536` OOM guard) and deterministic parallel multi-lane `PairedFastqReader` (`2..=8` matched R1/R2 lane pairs).

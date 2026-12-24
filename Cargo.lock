@@ -185,7 +185,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "drongo"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "drongo-align",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "drongo-align"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "drongo-index",
  "flate2",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "drongo-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -222,6 +222,7 @@ dependencies = [
  "genomics-anno",
  "genomics-core",
  "genomics-qc",
+ "memchr",
  "rayon",
  "rustc-hash",
  "smallvec",
@@ -231,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "drongo-index"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bytemuck",
  "crc32fast",

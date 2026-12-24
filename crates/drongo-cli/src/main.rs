@@ -7,9 +7,9 @@ use clap::{Parser, Subcommand};
 use drongo_align::{AssayPreset, SePairPosMode, SequencingPlatform, Tn5ShiftMode, UmiMode, WalksPolicy};
 use drongo_core::{
     bind_ann_to_didx, build_gann_from_files, drongo_build_gann_config, run_cohort_qc, run_compare,
-    run_fastq_qc, run_profile, run_str_merge, BuildGannConfig, CohortQcConfig, CompareConfig,
-    DrongoError, FastqQcConfig, FastqQcInput, MmapAnn, ProfileConfig, QcAssayMode, SignalMode,
-    TrackNormMode,
+    run_fastq_qc, run_merge_pairs, run_profile, run_str_merge, BuildGannConfig, CohortQcConfig,
+    CompareConfig, DrongoError, FastqQcConfig, FastqQcInput, MergePairsConfig, MmapAnn,
+    ProfileConfig, QcAssayMode, SignalMode, TrackNormMode,
 };
 use drongo_index::{build_didx_from_files, IndexBuildConfig, MmapDidx};
 use std::path::PathBuf;
@@ -317,6 +317,23 @@ enum Commands {
         /// Minimum Phred base quality at the SNP base position (ignored for FASTA).
         #[arg(long = "min-bq", default_value_t = 20)]
         min_bq: u8,
+    },
+
+    /// Merge two or more sorted 4DN `.pairs` / `.pairs.gz` files into a single BGZF `.pairs.gz`
+    /// (biological replicate pooling by default; pass `--dedup` for technical lane deduplication).
+    MergePairs {
+        /// Sorted 4DN `.pairs` / `.pairs.gz` input files (`>= 2`).
+        #[arg(required = true, num_args = 2..)]
+        inputs: Vec<PathBuf>,
+        /// Output `.pairs.gz` (SAMv1 BGZF) or `.pairs` path.
+        #[arg(short = 'o', long = "out", required = true)]
+        out: PathBuf,
+        /// Collapse cross-input 2D coordinate duplicates via `±wobble` non-transitive greedy dedup (off by default to preserve biological replicates).
+        #[arg(long = "dedup", default_value_t = false)]
+        dedup: bool,
+        /// 2D coordinate wobble tolerance in bp when `--dedup` is enabled (default `3`).
+        #[arg(long = "hic-dedup-wobble", default_value_t = 3)]
+        hic_dedup_wobble: u32,
     },
 
     /// Paired Case-vs-Control chromatin comparison (same-donor check, Target-vs-IgG/Input equivalence QC `Top500_Log2FC_vs_IgG`/`Bin1kb_Corr_vs_IgG`/`IgG_Comparison_Status`, differential variants/CNV/ASCA, and spike-in/CPM signal shift).
@@ -943,6 +960,63 @@ fn run(cli: Cli) -> drongo_core::Result<u8> {
             Ok(0)
         }
 
+        Commands::MergePairs {
+            inputs,
+            out,
+            dedup,
+            hic_dedup_wobble,
+        } => {
+            let cfg = MergePairsConfig {
+                inputs,
+                out_path: out.clone(),
+                enable_dedup: dedup,
+                wobble_bp: hic_dedup_wobble,
+            };
+            let rep = run_merge_pairs(&cfg)?;
+            let rate = if rep.elapsed_secs > 0.0 {
+                (rep.total_input_pairs as f64) / rep.elapsed_secs
+            } else {
+                0.0
+            };
+            for (p, cnt) in &rep.per_input_pairs {
+                eprintln!("[drongo merge-pairs] input={} pairs={}", p.display(), cnt);
+            }
+            if dedup {
+                let dup_pct = if rep.total_input_pairs > 0 {
+                    100.0 * (rep.duplicate_pairs as f64) / (rep.total_input_pairs as f64)
+                } else {
+                    0.0
+                };
+                println!(
+                    "Merged {} files -> {} in {:.2}s ({:.2}M pairs/s) | input={} emitted={} dedup_collapsed={} ({:.2}%, wobble=+-{}bp) | chroms={} cols={}",
+                    rep.per_input_pairs.len(),
+                    out.display(),
+                    rep.elapsed_secs,
+                    rate / 1e6,
+                    rep.total_input_pairs,
+                    rep.emitted_pairs,
+                    rep.duplicate_pairs,
+                    dup_pct,
+                    hic_dedup_wobble,
+                    rep.chrom_count,
+                    rep.columns.len(),
+                );
+            } else {
+                println!(
+                    "Merged {} files -> {} in {:.2}s ({:.2}M pairs/s) | input={} emitted={} (dedup=off) | chroms={} cols={}",
+                    rep.per_input_pairs.len(),
+                    out.display(),
+                    rep.elapsed_secs,
+                    rate / 1e6,
+                    rep.total_input_pairs,
+                    rep.emitted_pairs,
+                    rep.chrom_count,
+                    rep.columns.len(),
+                );
+            }
+            Ok(0)
+        }
+
         Commands::Compare {
             case,
             control,
@@ -1380,5 +1454,104 @@ mod tests {
         assert_eq!(code_pass, 0, "PASS library must exit 0 even with --fail-on-bad-qc");
         let qc_pass = std::fs::read_to_string(format!("{}.qc.tsv", out_pass.display())).unwrap();
         assert_eq!(extract_qc_col(&qc_pass, "Signal_QC_Status"), "PASS");
+    }
+
+    #[test]
+    fn test_merge_pairs_cli_flags_end_to_end_and_gzip_integrity() {
+        // 1. CLI flag parsing (positional >= 2 inputs, -o, -t, --dedup, --hic-dedup-wobble)
+        let cli = Cli::try_parse_from([
+            "drongo",
+            "merge-pairs",
+            "a.pairs.gz",
+            "b.pairs.gz",
+            "c.pairs.gz",
+            "-o",
+            "pool.pairs.gz",
+            "-t",
+            "4",
+            "--dedup",
+            "--hic-dedup-wobble",
+            "5",
+        ])
+        .unwrap();
+        assert_eq!(cli.threads, Some(4));
+        match cli.command {
+            Commands::MergePairs {
+                inputs,
+                out,
+                dedup,
+                hic_dedup_wobble,
+            } => {
+                assert_eq!(inputs.len(), 3);
+                assert_eq!(out, PathBuf::from("pool.pairs.gz"));
+                assert!(dedup);
+                assert_eq!(hic_dedup_wobble, 5);
+            }
+            _ => panic!("expected MergePairs"),
+        }
+
+        // Single input must be rejected by clap
+        assert!(Cli::try_parse_from([
+            "drongo",
+            "merge-pairs",
+            "only_one.pairs.gz",
+            "-o",
+            "pool.pairs.gz",
+        ])
+        .is_err());
+
+        // 2. End-to-end CLI execution + `gzip -t` BGZF integrity check
+        let dir = tempfile::tempdir().unwrap();
+        let hdr = "\
+## pairs format v1.0.0\n\
+#sorted: chr1-chr2-pos1-pos2\n\
+#shape: upper triangle\n\
+#chromsize: chr1 248956422\n\
+#chromsize: chr2 242193529\n\
+#chromsize: chr10 133797422\n\
+#columns: readID chr1 pos1 chr2 pos2 strand1 strand2 pair_type mapq1 mapq2\n";
+        let a = dir.path().join("rep1.pairs");
+        let b = dir.path().join("rep2.pairs");
+        for (p, lines) in [
+            (
+                &a,
+                vec![
+                    ".\tchr1\t500\tchr1\t9000\t+\t-\tUU\t60\t60",
+                    ".\tchr2\t100\tchr2\t2000\t+\t+\tUU\t60\t60",
+                ],
+            ),
+            (
+                &b,
+                vec![
+                    ".\tchr1\t501\tchr1\t9001\t+\t-\tUU\t60\t60",
+                    ".\tchr10\t200\tchr10\t4000\t-\t+\tUU\t60\t60",
+                ],
+            ),
+        ] {
+            let mut body = String::from(hdr);
+            for l in lines {
+                body.push_str(l);
+                body.push('\n');
+            }
+            std::fs::write(p, body).unwrap();
+        }
+
+        let out_pool = dir.path().join("pool.pairs.gz");
+        let cli_run = Cli::try_parse_from([
+            "drongo",
+            "merge-pairs",
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "-o",
+            out_pool.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(run(cli_run).unwrap(), 0);
+
+        let status = std::process::Command::new("gzip")
+            .args(["-t", out_pool.to_str().unwrap()])
+            .status()
+            .expect("gzip -t executable");
+        assert!(status.success(), "gzip -t failed on merged BGZF .pairs.gz");
     }
 }
