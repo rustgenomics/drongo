@@ -9,7 +9,7 @@ description: >-
   `drongo merge-pairs`, `drongo qc`, `drongo str-merge`, `drongo cohort-qc`, `drongo compare`): emitting coordinate-sorted
   BGZF .fragments.bed.gz, 4DN .pairs.gz (with ±wobble 2D dedup, P(s) decay, and
   translocation / ecDNA trans-hub calling), and CPM or spike-in-normalized .bedGraph.gz /
-  BigWig v4 .bw tracks (feeding lanceotron-rs, MACS3, SEACR, cooler, or rusty-hiccups),
+  BigWig v4 .bw tracks (feeding lanceotron-rs, MACS3, SEACR, cooler, or lynxpoint),
   running zero-setup built-in DepMap cell-line authentication and Mycoplasma/viral/17-cassette
   vector QC (including alignment-free, zero-index `drongo qc` on raw FASTQ/FASTA/stdin streams,
   or full -d .gann override), inferring DNA sex dosage, running 4-way cross-assay
@@ -24,7 +24,7 @@ description: >-
 ## Scope & Tool Selection
 
 - **Use Drongo for:** Bulk short-read **ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C** (validated against `chromap` across 145.4M public K562 read pairs), and **low-pass DNA/Input/IgG** (CLI also exposes `--assay microc` and `--assay hichip` presets).
-- **Peak calling & 3D loop/matrix boundary:** Drongo does not replace dedicated peak callers or 3D loop/TAD callers. Pipe Drongo's `.fragments.bed.gz` or `.bw` directly into **`lanceotron-rs`** (or `MACS3` / `SEACR`), optionally passing the resulting `--peaks <bed>` back into `drongo profile` or `drongo compare`. Feed Drongo's 4DN BGZF `.pairs.gz` directly into **`rusty-hiccups`** (or `cooler cload pairs` / `Juicer`).
+- **Peak calling & 3D loop/matrix boundary:** Drongo does not replace dedicated peak callers or 3D loop/TAD callers. Pipe Drongo's `.fragments.bed.gz` or `.bw` directly into **`lanceotron-rs`** (or `MACS3` / `SEACR`), optionally passing the resulting `--peaks <bed>` back into `drongo profile` or `drongo compare`. Feed Drongo's 4DN BGZF `.pairs.gz` directly into **`lynxpoint`** (`lynxpoint run` / `bin` / `balance` / `call` / `refine`, or `cooler cload pairs` / `Juicer`).
 - **Sibling suite selection:**
   - **Drongo:** ATAC-seq, CUT&RUN, CUT&Tag, ChIP-seq, Hi-C, low-pass DNA/Input/IgG.
   - **Loris:** bulk RNA-seq genomic profiling (variants, fusions, ASE/ASTS, CNVs, auth, microbial).
