@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/rustgenomics/drongo/actions/workflows/ci.yml/badge.svg)](https://github.com/rustgenomics/drongo/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/drongo.svg)](https://crates.io/crates/drongo)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25722242.svg)](https://doi.org/10.5281/zenodo.25722242)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 <img src="docs/figures/drongo_logo.png" align="right" width="165" alt="Drongo logo" />
